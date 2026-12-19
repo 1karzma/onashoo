@@ -497,7 +497,7 @@
   }
 
   window.ONASHOO_API_BASE = API_BASE;
-  window.ONASHOO_GOOGLE_CLIENT_ID = "PASTE_YOUR_CLIENT_ID_HERE.apps.googleusercontent.com"; // Paste your Google OAuth 2.0 Web Client ID here
+  window.ONASHOO_GOOGLE_CLIENT_ID = "399222596717-kke59pdhb1b0qk1fpt4mo9b4p2pnjbip.apps.googleusercontent.com";
 
   window.ONASHOO_GET_CACHED_CATALOG = function () {
     if (!API_BASE) return null;
