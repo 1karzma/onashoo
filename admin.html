@@ -698,12 +698,6 @@
             <label for="f-synopsis">Synopsis</label>
             <textarea id="f-synopsis" class="textarea" placeholder="Short description..."></textarea>
           </div>
-          <div class="field form-full">
-            <label class="checkbox-row">
-              <input id="f-trending" type="checkbox" />
-              <span>Feature in Trending Now</span>
-            </label>
-          </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" id="cancel-title-modal">Cancel</button>
@@ -1124,7 +1118,6 @@
         $("f-play-url").value = item ? item.play_url || "" : "";
         $("f-poster-url").value = item ? item.poster_url || "" : "";
         $("f-synopsis").value = item ? item.synopsis || "" : "";
-        $("f-trending").checked = Boolean(item && item.trending);
         $("title-modal").classList.remove("hidden");
       }
 
@@ -1292,8 +1285,7 @@
               runtime: $("f-runtime").value.trim(),
               play_url: $("f-play-url").value.trim(),
               poster_url: $("f-poster-url").value.trim(),
-              synopsis: $("f-synopsis").value.trim(),
-              trending: $("f-trending").checked
+              synopsis: $("f-synopsis").value.trim()
             })
           });
           $("title-modal").classList.add("hidden");

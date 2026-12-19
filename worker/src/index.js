@@ -93,13 +93,13 @@ async function getAuthedUser(request, env) {
 }
 
 async function handleGetCatalog(request, env) {
-  const [titlesRes, episodesRes, ratingsRes] = await Promise.all([
+  const [titlesRes, episodesRes, ratingsRes, engagementRes] = await Promise.all([
     env.DB.prepare(
       `SELECT id, title, type, genre, year, rating, trending, creator, audio,
-              runtime, play_url, poster_url, synopsis, status
+              runtime, play_url, poster_url, synopsis, status, created_at
        FROM titles
        WHERE status = 'published'
-       ORDER BY trending DESC, year DESC, title ASC`
+       ORDER BY year DESC, title ASC`
     ).all(),
     env.DB.prepare(
       `SELECT id, title_id, season, episode_number, episode_title, duration, play_url
@@ -111,12 +111,33 @@ async function handleGetCatalog(request, env) {
       `SELECT title_id, ROUND(AVG(score), 1) AS avg_score, COUNT(*) AS vote_count
        FROM user_ratings
        GROUP BY title_id`
+    ).all(),
+    env.DB.prepare(
+      `SELECT title_id,
+              SUM(
+                CASE event_type
+                  WHEN 'complete' THEN 5
+                  WHEN 'track' THEN 4
+                  WHEN 'play' THEN 3
+                  WHEN 'rate' THEN 2
+                  ELSE 0
+                END * CASE WHEN timestamp >= datetime('now', '-3 days') THEN 1.5 ELSE 1.0 END
+              ) + COUNT(DISTINCT user_id) * 2 AS score
+       FROM watch_events
+       WHERE title_id != ''
+         AND timestamp >= datetime('now', '-14 days')
+       GROUP BY title_id`
     ).all()
   ]);
 
   const ratingMap = new Map();
   for (const r of ratingsRes.results || []) {
     ratingMap.set(r.title_id, { avg: String(r.avg_score), votes: r.vote_count });
+  }
+
+  const engagementMap = new Map();
+  for (const e of engagementRes.results || []) {
+    engagementMap.set(e.title_id, Number(e.score) || 0);
   }
 
   const epMap = new Map();
@@ -138,6 +159,11 @@ async function handleGetCatalog(request, env) {
   const catalog = (titlesRes.results || []).map((row) => {
     const liveRating = ratingMap.get(row.id);
     const effectiveRating = liveRating ? liveRating.avg : (row.rating || "").trim();
+    const eventScore = engagementMap.get(row.id) || 0;
+    const ratingScore = liveRating
+      ? liveRating.votes * 1.5 + (Number(liveRating.avg) || 0) * 0.2
+      : (Number(effectiveRating) || 0) * 0.1;
+    const trendingScore = Math.round((eventScore + ratingScore) * 100) / 100;
 
     const item = {
       id: row.id,
@@ -147,7 +173,8 @@ async function handleGetCatalog(request, env) {
       year: row.year,
       rating: effectiveRating,
       ratingVotes: liveRating ? liveRating.votes : 0,
-      trending: Boolean(row.trending),
+      trending: false,
+      trendingScore,
       creator: row.creator || "",
       audio: row.audio || "Swahili",
       posterUrl: row.poster_url || "",
@@ -167,6 +194,18 @@ async function handleGetCatalog(request, env) {
     }
     return item;
   });
+
+  // Sort by automatic trending score, then newest year, then title
+  catalog.sort((a, b) => {
+    if (b.trendingScore !== a.trendingScore) return b.trendingScore - a.trendingScore;
+    if ((b.year || 0) !== (a.year || 0)) return (b.year || 0) - (a.year || 0);
+    return a.title.localeCompare(b.title);
+  });
+
+  const trendingLimit = Math.min(8, catalog.length);
+  for (let i = 0; i < trendingLimit; i++) {
+    catalog[i].trending = true;
+  }
 
   return json({ ok: true, count: catalog.length, catalog }, 200, request, env);
 }
