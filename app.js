@@ -4,6 +4,7 @@
 
 (function () {
   const STORAGE_KEY = "onashoo_state_v1";
+  const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
   let CATALOG =
     (typeof window.ONASHOO_GET_CACHED_CATALOG === "function" && window.ONASHOO_GET_CACHED_CATALOG()) ||
     window.ONASHOO_CATALOG ||
@@ -148,6 +149,7 @@
       discoverTab: "trending", // trending | bongo | simulizi
       searchQuery: "",
       signedIn: true,
+      sessionExpiresAt: Date.now() + SESSION_DURATION_MS,
       user: {
         username: "amanik",
         email: "amanik@gmail.com",
@@ -173,13 +175,22 @@
       if (!raw) return createDefaultState();
       const parsed = JSON.parse(raw);
       const def = createDefaultState();
-      return {
+      const merged = {
         ...def,
         ...parsed,
         user: { ...def.user, ...(parsed.user || {}) },
         prefs: { ...def.prefs, ...(parsed.prefs || {}) },
         watchedEpisodes: { ...def.watchedEpisodes, ...(parsed.watchedEpisodes || {}) }
       };
+      if (merged.signedIn) {
+        if (!merged.sessionExpiresAt) {
+          merged.sessionExpiresAt = Date.now() + SESSION_DURATION_MS;
+        } else if (Date.now() > Number(merged.sessionExpiresAt)) {
+          merged.signedIn = false;
+          merged.sessionExpiresAt = null;
+        }
+      }
+      return merged;
     } catch {
       return createDefaultState();
     }
@@ -1227,6 +1238,7 @@
       if (signOutBtn) {
         signOutBtn.addEventListener("click", () => {
           state.signedIn = false;
+          state.sessionExpiresAt = null;
           saveState();
           closeModal();
           renderNavAndStaticI18n();
@@ -1269,6 +1281,7 @@
     if (googleBtn) {
       googleBtn.addEventListener("click", () => {
         state.signedIn = true;
+        state.sessionExpiresAt = Date.now() + SESSION_DURATION_MS;
         saveState();
         renderAll();
         showToast(t("toastSignedIn"));
