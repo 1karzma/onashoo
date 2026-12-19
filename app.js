@@ -4,7 +4,10 @@
 
 (function () {
   const STORAGE_KEY = "onashoo_state_v1";
-  const CATALOG = window.ONASHOO_CATALOG || [];
+  let CATALOG =
+    (typeof window.ONASHOO_GET_CACHED_CATALOG === "function" && window.ONASHOO_GET_CACHED_CATALOG()) ||
+    window.ONASHOO_CATALOG ||
+    [];
 
   const I18N = {
     en: {
@@ -131,7 +134,11 @@
 
   function createDefaultState() {
     // Pre-populate realistic tracked items matching the Onashoo mockups
-    const nightfallS1Ids = CATALOG.find((x) => x.id === "nightfall").seasons[0].episodes.map((e) => e.id);
+    const nightfall = CATALOG.find((x) => x.id === "nightfall");
+    const nightfallS1Ids =
+      nightfall && nightfall.seasons && nightfall.seasons[0]
+        ? nightfall.seasons[0].episodes.map((e) => e.id)
+        : [];
     const nightfallS2Watched = ["s2e1", "s2e2", "s2e3", "s2e4"];
     const detectiveWatched = ["s1e1", "s1e2", "s1e3", "s1e4", "s1e5", "s1e6", "s1e7"];
 
@@ -1269,6 +1276,21 @@
     }
 
     renderAll();
+
+    // Sync live catalog directly from Google Sheets (no Apps Script required)
+    if (typeof window.ONASHOO_FETCH_LIVE_CATALOG === "function") {
+      window
+        .ONASHOO_FETCH_LIVE_CATALOG()
+        .then((liveCatalog) => {
+          if (Array.isArray(liveCatalog) && liveCatalog.length > 0) {
+            CATALOG = liveCatalog;
+            renderAll();
+          }
+        })
+        .catch(() => {
+          // Silently keep built-in / cached catalog if sheet is not public yet or offline
+        });
+    }
   }
 
   document.addEventListener("DOMContentLoaded", init);
