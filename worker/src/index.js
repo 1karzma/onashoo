@@ -362,47 +362,78 @@ async function handleLogout(request, env) {
   return json({ ok: true }, 200, request, env);
 }
 
-async function handleGetAnalytics(request, env) {
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+];
+const MONTH_SHORT = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+];
+
+async function handleGetAnalytics(request, env, url) {
   if (!requireAdmin(request, env)) {
     return json({ ok: false, error: "Forbidden" }, 403, request, env);
   }
 
-  const [kpiRow, showsRes, formatRes, searchRes, genreEventsRes] = await Promise.all([
+  const now = new Date();
+  const currentYear = now.getUTCFullYear();
+  const currentMonthStr = now.toISOString().slice(0, 7);
+
+  const reqYearRaw = (url && url.searchParams.get("year")) || "";
+  const reqMonthRaw = (url && url.searchParams.get("month")) || "";
+
+  let selectedMonth = /^\d{4}-\d{2}$/.test(reqMonthRaw) ? reqMonthRaw : currentMonthStr;
+  let selectedYear = /^\d{4}$/.test(reqYearRaw) ? Number(reqYearRaw) : Number(selectedMonth.slice(0, 4));
+  if (!/^\d{4}-\d{2}$/.test(reqMonthRaw) && /^\d{4}$/.test(reqYearRaw)) {
+    selectedMonth = `${selectedYear}-${selectedMonth.slice(5, 7)}`;
+  } else if (/^\d{4}-\d{2}$/.test(reqMonthRaw)) {
+    selectedYear = Number(selectedMonth.slice(0, 4));
+  }
+
+  const selMonthNum = Math.min(12, Math.max(1, Number(selectedMonth.slice(5, 7)) || 1));
+  const selectedYearStr = String(selectedYear);
+  const selectedMonthLabel = `${MONTH_NAMES[selMonthNum - 1]} ${selectedYear}`;
+  const selectedMonthShort = `${MONTH_SHORT[selMonthNum - 1]} ${selectedYear}`;
+
+  const [kpiRow, showsRes, formatRes, searchRes, genreEventsRes, monthlyRes, yearsRes] = await Promise.all([
     env.DB.prepare(
       `SELECT
         SUM(CASE WHEN event_type = 'play' AND event_date = date('now') THEN 1 ELSE 0 END) AS plays_today,
         SUM(CASE WHEN event_type = 'play' AND event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
-        SUM(CASE WHEN event_type = 'play' AND event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN event_type = 'play' AND substr(event_date, 1, 7) = ? THEN 1 ELSE 0 END) AS plays_month,
         SUM(CASE WHEN event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
         SUM(CASE WHEN event_type = 'complete' THEN 1 ELSE 0 END) AS total_completions,
-        ROUND(COALESCE(SUM(watch_minutes), 0) / 60.0, 1) AS total_watch_hours
+        SUM(CASE WHEN event_type = 'complete' AND substr(event_date, 1, 7) = ? THEN 1 ELSE 0 END) AS completions_month,
+        ROUND(COALESCE(SUM(watch_minutes), 0) / 60.0, 1) AS total_watch_hours,
+        ROUND(COALESCE(SUM(CASE WHEN substr(event_date, 1, 7) = ? THEN watch_minutes ELSE 0 END), 0) / 60.0, 1) AS watch_hours_month
        FROM watch_events`
-    ).first(),
+    ).bind(selectedMonth, selectedMonth, selectedMonth).first(),
     env.DB.prepare(
       `SELECT
         t.id, t.title, t.type, t.genre,
         SUM(CASE WHEN e.event_type = 'play' AND e.event_date = date('now') THEN 1 ELSE 0 END) AS plays_today,
         SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
-        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN e.event_type = 'play' AND substr(e.event_date, 1, 7) = ? THEN 1 ELSE 0 END) AS plays_month,
         SUM(CASE WHEN e.event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
         SUM(CASE WHEN e.event_type = 'complete' THEN 1 ELSE 0 END) AS completions,
         SUM(CASE WHEN e.event_type = 'track' THEN 1 ELSE 0 END) AS tracks
        FROM titles t
        LEFT JOIN watch_events e ON e.title_id = t.id
        GROUP BY t.id
-       ORDER BY plays_all_time DESC, plays_30d DESC, t.title ASC`
-    ).all(),
+       ORDER BY plays_all_time DESC, plays_month DESC, t.title ASC`
+    ).bind(selectedMonth).all(),
     env.DB.prepare(
       `SELECT
         t.type AS format,
         SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
-        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN e.event_type = 'play' AND substr(e.event_date, 1, 7) = ? THEN 1 ELSE 0 END) AS plays_month,
         SUM(CASE WHEN e.event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
         SUM(CASE WHEN e.event_type = 'complete' THEN 1 ELSE 0 END) AS completions
        FROM titles t
        LEFT JOIN watch_events e ON e.title_id = t.id
        GROUP BY t.type`
-    ).all(),
+    ).bind(selectedMonth).all(),
     env.DB.prepare(
       `SELECT LOWER(TRIM(search_query)) AS query, COUNT(*) AS count
        FROM watch_events
@@ -416,13 +447,32 @@ async function handleGetAnalytics(request, env) {
        FROM watch_events e
        JOIN titles t ON t.id = e.title_id
        WHERE e.event_type IN ('play', 'complete')`
+    ).all(),
+    env.DB.prepare(
+      `SELECT
+        substr(e.event_date, 1, 7) AS ym,
+        SUM(CASE WHEN e.event_type = 'play' THEN 1 ELSE 0 END) AS plays,
+        SUM(CASE WHEN e.event_type = 'complete' THEN 1 ELSE 0 END) AS completions,
+        SUM(CASE WHEN e.event_type = 'track' THEN 1 ELSE 0 END) AS tracks,
+        SUM(CASE WHEN e.event_type = 'search' THEN 1 ELSE 0 END) AS searches,
+        ROUND(COALESCE(SUM(e.watch_minutes), 0) / 60.0, 1) AS watch_hours,
+        SUM(CASE WHEN e.event_type = 'play' AND t.type = 'bongo' THEN 1 ELSE 0 END) AS bongo_plays,
+        SUM(CASE WHEN e.event_type = 'play' AND t.type = 'simulizi' THEN 1 ELSE 0 END) AS simulizi_plays
+       FROM watch_events e
+       LEFT JOIN titles t ON t.id = e.title_id
+       WHERE substr(e.event_date, 1, 4) = ?
+       GROUP BY substr(e.event_date, 1, 7)`
+    ).bind(selectedYearStr).all(),
+    env.DB.prepare(
+      `SELECT DISTINCT substr(event_date, 1, 4) AS yr
+       FROM watch_events
+       WHERE length(event_date) >= 4
+       ORDER BY yr DESC`
     ).all()
   ]);
 
-  const now = new Date();
   const todayStr = now.toISOString().slice(0, 10);
   const d7Str = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
-  const d30Str = new Date(now.getTime() - 29 * 86400000).toISOString().slice(0, 10);
 
   const genreStats = new Map();
   let totalGenrePlays = 0;
@@ -434,7 +484,7 @@ async function handleGetAnalytics(request, env) {
       .filter(Boolean);
     for (const g of parts) {
       if (!genreStats.has(g)) {
-        genreStats.set(g, { genre: g, plays_today: 0, plays_7d: 0, plays_30d: 0, plays_all_time: 0, completions: 0 });
+        genreStats.set(g, { genre: g, plays_today: 0, plays_7d: 0, plays_month: 0, plays_all_time: 0, completions: 0 });
       }
       const stat = genreStats.get(g);
       if (row.event_type === "play") {
@@ -442,7 +492,7 @@ async function handleGetAnalytics(request, env) {
         totalGenrePlays += 1;
         if (row.event_date === todayStr) stat.plays_today += 1;
         if (row.event_date >= d7Str) stat.plays_7d += 1;
-        if (row.event_date >= d30Str) stat.plays_30d += 1;
+        if (String(row.event_date || "").slice(0, 7) === selectedMonth) stat.plays_month += 1;
       } else if (row.event_type === "complete") {
         stat.completions += 1;
       }
@@ -466,11 +516,50 @@ async function handleGetAnalytics(request, env) {
     completion_rate_pct: f.plays_all_time > 0 ? Math.round((f.completions / f.plays_all_time) * 1000) / 10 : 0
   }));
 
+  const monthlyMap = new Map();
+  for (const r of monthlyRes.results || []) {
+    monthlyMap.set(r.ym, r);
+  }
+  const monthlyBreakdown = MONTH_NAMES.map((name, idx) => {
+    const mm = String(idx + 1).padStart(2, "0");
+    const ym = `${selectedYearStr}-${mm}`;
+    const r = monthlyMap.get(ym) || {};
+    const plays = Number(r.plays) || 0;
+    const completions = Number(r.completions) || 0;
+    return {
+      month: ym,
+      monthIndex: idx + 1,
+      label: name,
+      shortLabel: MONTH_SHORT[idx],
+      plays,
+      completions,
+      completion_rate_pct: plays > 0 ? Math.round((completions / plays) * 1000) / 10 : 0,
+      tracks: Number(r.tracks) || 0,
+      searches: Number(r.searches) || 0,
+      watch_hours: Number(r.watch_hours) || 0,
+      bongo_plays: Number(r.bongo_plays) || 0,
+      simulizi_plays: Number(r.simulizi_plays) || 0
+    };
+  });
+
+  const yearSet = new Set([currentYear, selectedYear]);
+  for (const r of yearsRes.results || []) {
+    const y = Number(r.yr);
+    if (y >= 2020 && y <= 2100) yearSet.add(y);
+  }
+  const availableYears = Array.from(yearSet).sort((a, b) => b - a);
+
   return json(
     {
       ok: true,
       generatedAt: now.toISOString(),
+      selectedYear,
+      selectedMonth,
+      selectedMonthLabel,
+      selectedMonthShort,
+      availableYears,
       kpis: kpiRow || {},
+      monthlyBreakdown,
       shows,
       genres,
       formats,
@@ -619,7 +708,7 @@ export default {
         return await handleLogout(request, env);
       }
       if (request.method === "GET" && path === "/api/analytics") {
-        return await handleGetAnalytics(request, env);
+        return await handleGetAnalytics(request, env, url);
       }
       if (request.method === "GET" && path === "/api/admin/titles") {
         return await handleAdminListTitles(request, env);

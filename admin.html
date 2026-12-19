@@ -262,6 +262,58 @@
     .format-stat-row { display: flex; justify-content: space-between; font-size: 0.84rem; margin-top: 8px; color: var(--muted); }
     .format-stat-row strong { color: var(--text); }
 
+    /* Month Chart */
+    .month-bar-wrap {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(44px, 1fr));
+      gap: 8px;
+      align-items: end;
+      height: 168px;
+      padding: 14px 6px 4px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    .month-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      padding: 6px 4px;
+      border-radius: 8px;
+      transition: background 0.15s;
+      height: 100%;
+      justify-content: flex-end;
+    }
+    .month-col:hover { background: rgba(255, 255, 255, 0.04); }
+    .month-col.active { background: rgba(110, 164, 216, 0.14); }
+    .month-col-val { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .month-col.active .month-col-val { color: var(--text); font-weight: 700; }
+    .month-col-track {
+      width: 100%;
+      max-width: 28px;
+      height: 92px;
+      background: var(--bg);
+      border-radius: 6px;
+      display: flex;
+      align-items: flex-end;
+      overflow: hidden;
+    }
+    .month-col-fill {
+      width: 100%;
+      background: linear-gradient(180deg, var(--accent), #4cc9f0);
+      border-radius: 6px 6px 0 0;
+      transition: height 0.25s ease;
+    }
+    .month-col.active .month-col-fill {
+      background: linear-gradient(180deg, var(--green), var(--accent));
+    }
+    .month-col-lbl { font-size: 0.74rem; color: var(--muted); font-weight: 600; }
+    .month-col.active .month-col-lbl { color: var(--accent); }
+    tr.active-month-row td { background: rgba(110, 164, 216, 0.09); }
+    .month-row-clickable { cursor: pointer; }
+
     /* Toolbar */
     .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .toolbar .input { width: 230px; }
@@ -362,20 +414,61 @@
     <main class="container">
       <!-- ANALYTICS TAB -->
       <section id="tab-analytics">
+        <div class="card" style="padding: 14px 20px; margin-bottom: 18px;">
+          <div class="card-header" style="margin-bottom: 0;">
+            <div>
+              <div class="card-title">Viewing Period: <span id="active-period-label">This Month</span></div>
+              <div class="card-sub">Switch between calendar months (January – December) to inspect monthly performance</div>
+            </div>
+            <div class="toolbar">
+              <select id="month-select" class="select" aria-label="Select Month"></select>
+              <select id="year-select" class="select" style="width: 110px;" aria-label="Select Year"></select>
+            </div>
+          </div>
+        </div>
+
         <div class="kpi-grid" id="kpi-grid"></div>
 
         <div class="card">
           <div class="card-header">
             <div>
+              <div class="card-title">Monthly Statistics (<span id="monthly-year-label">2026</span>)</div>
+              <div class="card-sub">Click any month below to filter KPIs, shows, genres, and format breakdown</div>
+            </div>
+          </div>
+          <div class="month-bar-wrap" id="month-chart"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Month</th>
+                  <th class="num">Plays</th>
+                  <th class="num">Bongo Movies</th>
+                  <th class="num">Simulizi</th>
+                  <th class="num">Completed</th>
+                  <th class="num">Comp. %</th>
+                  <th class="num">Tracks</th>
+                  <th class="num">Searches</th>
+                  <th class="num">Watch Hrs</th>
+                </tr>
+              </thead>
+              <tbody id="monthly-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
               <div class="card-title">Most Watched Shows</div>
-              <div class="card-sub">Compare Daily, Weekly, Monthly, and All-Time demand plus completion rates</div>
+              <div class="card-sub">Compare Today, Weekly, <span id="shows-month-sub">Selected Month</span>, and All-Time demand plus completion rates</div>
             </div>
             <div class="toolbar">
               <select id="show-sort" class="select">
                 <option value="plays_all_time">Sort: All-Time Plays</option>
                 <option value="plays_today">Sort: Today</option>
                 <option value="plays_7d">Sort: Last 7 Days</option>
-                <option value="plays_30d">Sort: Last 30 Days</option>
+                <option value="plays_month" id="sort-month-opt">Sort: Selected Month</option>
                 <option value="completion_rate_pct">Sort: Completion Rate</option>
                 <option value="tracks">Sort: Tracks</option>
               </select>
@@ -390,7 +483,7 @@
                   <th>Genre</th>
                   <th class="num">Today</th>
                   <th class="num">7d</th>
-                  <th class="num">30d</th>
+                  <th class="num" id="shows-month-col">Month</th>
                   <th class="num">All-Time</th>
                   <th class="num">Completed</th>
                   <th class="num">Comp. %</th>
@@ -628,6 +721,14 @@
       let analyticsData = null;
       let titlesData = [];
       let editingId = null;
+      const nowInit = new Date();
+      let selectedYear = nowInit.getFullYear();
+      let selectedMonth = `${selectedYear}-${String(nowInit.getMonth() + 1).padStart(2, "0")}`;
+
+      const MONTH_NAMES = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+      ];
 
       const $ = (id) => document.getElementById(id);
 
@@ -662,27 +763,61 @@
         return data;
       }
 
+      async function loadAnalyticsOnly() {
+        const qs = `?year=${encodeURIComponent(selectedYear)}&month=${encodeURIComponent(selectedMonth)}`;
+        analyticsData = await apiFetch("/api/analytics" + qs);
+        selectedYear = analyticsData.selectedYear || selectedYear;
+        selectedMonth = analyticsData.selectedMonth || selectedMonth;
+        renderAnalytics();
+      }
+
       async function loadAll() {
+        const qs = `?year=${encodeURIComponent(selectedYear)}&month=${encodeURIComponent(selectedMonth)}`;
         const [analytics, titlesRes] = await Promise.all([
-          apiFetch("/api/analytics"),
+          apiFetch("/api/analytics" + qs),
           apiFetch("/api/admin/titles")
         ]);
         analyticsData = analytics;
+        selectedYear = analyticsData.selectedYear || selectedYear;
+        selectedMonth = analyticsData.selectedMonth || selectedMonth;
         titlesData = titlesRes.titles || [];
         renderAnalytics();
         renderTitles();
       }
 
+      function renderPeriodSelectors() {
+        const years = (analyticsData && analyticsData.availableYears) || [selectedYear];
+        $("year-select").innerHTML = years
+          .map((y) => `<option value="${y}" ${y === selectedYear ? "selected" : ""}>${y}</option>`)
+          .join("");
+        $("month-select").innerHTML = MONTH_NAMES.map((name, idx) => {
+          const ym = `${selectedYear}-${String(idx + 1).padStart(2, "0")}`;
+          return `<option value="${ym}" ${ym === selectedMonth ? "selected" : ""}>${name} ${selectedYear}</option>`;
+        }).join("");
+        const mLabel = (analyticsData && analyticsData.selectedMonthLabel) || selectedMonth;
+        const mShort = (analyticsData && analyticsData.selectedMonthShort) || selectedMonth;
+        $("active-period-label").textContent = mLabel;
+        $("monthly-year-label").textContent = selectedYear;
+        $("shows-month-sub").textContent = mLabel;
+        $("shows-month-col").textContent = mShort;
+        $("sort-month-opt").textContent = "Sort: " + mLabel;
+      }
+
       function renderAnalytics() {
         if (!analyticsData) return;
+        renderPeriodSelectors();
+
         const k = analyticsData.kpis || {};
+        const mLabel = analyticsData.selectedMonthLabel || selectedMonth;
+        const mShort = analyticsData.selectedMonthShort || selectedMonth;
+
         $("kpi-grid").innerHTML = [
           { label: "Plays Today", value: k.plays_today || 0, sub: "Real-time" },
           { label: "Last 7 Days", value: k.plays_7d || 0, sub: "Weekly demand" },
-          { label: "Last 30 Days", value: k.plays_30d || 0, sub: "Monthly demand" },
+          { label: mLabel, value: k.plays_month || 0, sub: `${k.completions_month || 0} completions · ${k.watch_hours_month || 0}h` },
           { label: "All-Time Plays", value: k.plays_all_time || 0, sub: "Total starts" },
-          { label: "Completions", value: k.total_completions || 0, sub: "Finished titles/eps" },
-          { label: "Watch Hours", value: (k.total_watch_hours || 0) + "h", sub: "Logged duration" }
+          { label: "Completions", value: k.total_completions || 0, sub: "All-time finished" },
+          { label: "Watch Hours", value: (k.total_watch_hours || 0) + "h", sub: "All-time logged" }
         ]
           .map(
             (c) => `
@@ -692,6 +827,41 @@
             <div class="kpi-sub">${esc(c.sub)}</div>
           </div>`
           )
+          .join("");
+
+        const months = analyticsData.monthlyBreakdown || [];
+        const maxMonthPlays = months.reduce((m, r) => Math.max(m, r.plays || 0), 1);
+        $("month-chart").innerHTML = months
+          .map((m) => {
+            const pct = m.plays > 0 ? Math.max(8, Math.round((m.plays / maxMonthPlays) * 100)) : 0;
+            const isActive = m.month === selectedMonth;
+            return `
+              <div class="month-col ${isActive ? "active" : ""}" data-pick-month="${esc(m.month)}" title="${esc(m.label)} ${selectedYear}: ${m.plays} plays">
+                <span class="month-col-val">${m.plays}</span>
+                <div class="month-col-track">
+                  <div class="month-col-fill" style="height:${pct}%"></div>
+                </div>
+                <span class="month-col-lbl">${esc(m.shortLabel)}</span>
+              </div>`;
+          })
+          .join("");
+
+        $("monthly-tbody").innerHTML = months
+          .map((m) => {
+            const isActive = m.month === selectedMonth;
+            return `
+              <tr class="month-row-clickable ${isActive ? "active-month-row" : ""}" data-pick-month="${esc(m.month)}">
+                <td><strong>${esc(m.label)}</strong> ${isActive ? `<span class="pill pill-published" style="margin-left:6px;">Selected</span>` : ""}</td>
+                <td class="num"><strong>${m.plays}</strong></td>
+                <td class="num">${m.bongo_plays}</td>
+                <td class="num">${m.simulizi_plays}</td>
+                <td class="num">${m.completions}</td>
+                <td class="num">${m.completion_rate_pct}%</td>
+                <td class="num">${m.tracks}</td>
+                <td class="num">${m.searches}</td>
+                <td class="num">${m.watch_hours}h</td>
+              </tr>`;
+          })
           .join("");
 
         renderShowsTable();
@@ -707,7 +877,7 @@
               <div class="bar-row">
                 <div class="bar-meta">
                   <strong>${esc(g.genre)}</strong>
-                  <span>${g.plays_all_time} plays (${g.share_pct}%) · 7d: ${g.plays_7d} · 30d: ${g.plays_30d}</span>
+                  <span>${g.plays_all_time} plays (${g.share_pct}%) · 7d: ${g.plays_7d} · ${esc(mShort)}: ${g.plays_month || 0}</span>
                 </div>
                 <div class="bar-track">
                   <div class="bar-fill" style="width:${Math.max(4, Math.round((g.plays_all_time / maxPlays) * 100))}%"></div>
@@ -728,7 +898,7 @@
                   ${f.format === "simulizi" ? "Simulizi" : "Bongo Movies"}
                 </span>
                 <div class="format-stat-row"><span>Last 7 Days</span><strong>${f.plays_7d || 0}</strong></div>
-                <div class="format-stat-row"><span>Last 30 Days</span><strong>${f.plays_30d || 0}</strong></div>
+                <div class="format-stat-row"><span>${esc(mLabel)}</span><strong>${f.plays_month || 0}</strong></div>
                 <div class="format-stat-row"><span>All-Time Plays</span><strong>${f.plays_all_time || 0}</strong></div>
                 <div class="format-stat-row"><span>Completion Rate</span><strong>${f.completion_rate_pct || 0}%</strong></div>
               </div>`
@@ -765,7 +935,7 @@
                 <td>${esc(s.genre)}</td>
                 <td class="num">${s.plays_today || 0}</td>
                 <td class="num">${s.plays_7d || 0}</td>
-                <td class="num">${s.plays_30d || 0}</td>
+                <td class="num">${s.plays_month || 0}</td>
                 <td class="num"><strong>${s.plays_all_time || 0}</strong></td>
                 <td class="num">${s.completions || 0}</td>
                 <td class="num">${s.completion_rate_pct || 0}%</td>
@@ -897,6 +1067,36 @@
           $("tab-analytics").classList.toggle("hidden", tab !== "analytics");
           $("tab-content").classList.toggle("hidden", tab !== "content");
         });
+      });
+
+      async function switchMonth(ym) {
+        if (!ym || ym === selectedMonth) return;
+        selectedMonth = ym;
+        selectedYear = Number(ym.slice(0, 4)) || selectedYear;
+        try {
+          await loadAnalyticsOnly();
+        } catch (err) {
+          showToast("Error: " + err.message);
+        }
+      }
+
+      $("month-select").addEventListener("change", (e) => switchMonth(e.target.value));
+      $("year-select").addEventListener("change", async (e) => {
+        selectedYear = Number(e.target.value) || selectedYear;
+        selectedMonth = `${selectedYear}-${selectedMonth.slice(5, 7)}`;
+        try {
+          await loadAnalyticsOnly();
+        } catch (err) {
+          showToast("Error: " + err.message);
+        }
+      });
+      $("month-chart").addEventListener("click", (e) => {
+        const col = e.target.closest("[data-pick-month]");
+        if (col) switchMonth(col.dataset.pickMonth);
+      });
+      $("monthly-tbody").addEventListener("click", (e) => {
+        const row = e.target.closest("[data-pick-month]");
+        if (row) switchMonth(row.dataset.pickMonth);
       });
 
       $("show-sort").addEventListener("change", renderShowsTable);
