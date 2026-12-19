@@ -4,6 +4,8 @@ compatibility_date = "2024-11-01"
 
 [vars]
 ALLOWED_ORIGINS = "*"
+GITHUB_REPO = "1karzma/onashoo"
+GITHUB_BRANCH = "main"
 
 [[d1_databases]]
 binding = "DB"

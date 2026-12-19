@@ -806,6 +806,12 @@
             <label for="yt-season">Default Season #</label>
             <input id="yt-season" class="input" type="number" min="1" value="1" />
           </div>
+          <div class="field form-full">
+            <label class="checkbox-row" style="cursor:pointer;">
+              <input id="yt-regen-poster" type="checkbox" checked />
+              <span>Regenerate 2:3 title poster from Episode 1 via Gemini &amp; upload to GitHub CDN</span>
+            </label>
+          </div>
         </div>
 
         <div id="yt-error" class="error-msg hidden"></div>
@@ -1350,7 +1356,8 @@
           format: $("yt-format").value,
           genre: $("yt-genre").value.trim(),
           audio: $("yt-audio").value,
-          season: Number($("yt-season").value) || 1
+          season: Number($("yt-season").value) || 1,
+          regenerate_poster: $("yt-regen-poster").checked
         };
         const checkedBoxes = Array.from(document.querySelectorAll("#yt-preview-list input[type=checkbox]:checked"));
         if (!$("yt-preview-box").classList.contains("hidden") && checkedBoxes.length > 0) {
@@ -1364,7 +1371,12 @@
         $("yt-preview-btn").disabled = true;
         $("yt-publish-btn").disabled = true;
         const origPublishText = $("yt-publish-btn").textContent;
-        $("yt-publish-btn").textContent = mode === "preview" ? "Fetching..." : "Publishing...";
+        $("yt-publish-btn").textContent =
+          mode === "preview"
+            ? "Fetching..."
+            : $("yt-regen-poster").checked
+              ? "Generating 2:3 Poster & Publishing..."
+              : "Publishing...";
 
         try {
           const res = await apiFetch("/api/admin/import-youtube", {
@@ -1409,7 +1421,12 @@
             $("yt-modal").classList.add("hidden");
             await loadAll();
             const epNote = res.title.type === "simulizi" ? ` (${res.episodesImported} episodes)` : "";
-            showToast(`Published "${res.title.title}"${epNote}`);
+            const posterNote = res.posterGenerated
+              ? " + 2:3 poster"
+              : res.posterWarning
+                ? ` (poster fallback: ${res.posterWarning})`
+                : "";
+            showToast(`Published "${res.title.title}"${epNote}${posterNote}`);
           }
         } catch (err) {
           $("yt-error").textContent = err.message || "YouTube import failed";
