@@ -402,6 +402,7 @@
         <nav class="nav-tabs">
           <button class="nav-tab active" data-tab="analytics">Analytics</button>
           <button class="nav-tab" data-tab="content">Content Manager</button>
+          <button class="nav-tab" data-tab="users">Users</button>
         </nav>
       </div>
       <div class="topbar-right">
@@ -563,6 +564,59 @@
                 </tr>
               </thead>
               <tbody id="titles-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- USERS TAB -->
+      <section id="tab-users" class="hidden">
+        <div class="kpi-grid" style="margin-bottom: 18px;">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Users</div>
+            <div class="kpi-value" id="users-total">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Active</div>
+            <div class="kpi-value" id="users-active">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Suspended</div>
+            <div class="kpi-value" id="users-suspended">0</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Registered Users</div>
+              <div class="card-sub">Google accounts synced with Cloudflare D1</div>
+            </div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+              <input id="users-search" class="input" style="min-width:220px;" placeholder="Search username or email..." />
+              <select id="users-status-filter" class="select">
+                <option value="all">All Status</option>
+                <option value="active">Active</option>
+                <option value="suspended">Suspended</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Email</th>
+                  <th>Lang</th>
+                  <th class="num">Tracked</th>
+                  <th class="num">Watched</th>
+                  <th>Last Login</th>
+                  <th>Joined</th>
+                  <th>Status</th>
+                  <th class="num">Action</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -771,18 +825,93 @@
         renderAnalytics();
       }
 
+      let usersData = [];
+      let usersSummary = { totalUsers: 0, activeUsers: 0, suspendedUsers: 0 };
+
       async function loadAll() {
         const qs = `?year=${encodeURIComponent(selectedYear)}&month=${encodeURIComponent(selectedMonth)}`;
-        const [analytics, titlesRes] = await Promise.all([
+        const [analytics, titlesRes, usersRes] = await Promise.all([
           apiFetch("/api/analytics" + qs),
-          apiFetch("/api/admin/titles")
+          apiFetch("/api/admin/titles"),
+          apiFetch("/api/admin/users")
         ]);
         analyticsData = analytics;
         selectedYear = analyticsData.selectedYear || selectedYear;
         selectedMonth = analyticsData.selectedMonth || selectedMonth;
         titlesData = titlesRes.titles || [];
+        usersData = usersRes.users || [];
+        usersSummary = usersRes.summary || { totalUsers: usersData.length, activeUsers: 0, suspendedUsers: 0 };
         renderAnalytics();
         renderTitles();
+        renderUsers();
+      }
+
+      function formatDateShort(iso) {
+        if (!iso) return "—";
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+        return d.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+      }
+
+      function renderUsers() {
+        const totalEl = $("users-total");
+        const activeEl = $("users-active");
+        const suspEl = $("users-suspended");
+        if (totalEl) totalEl.textContent = String(usersSummary.totalUsers || 0);
+        if (activeEl) activeEl.textContent = String(usersSummary.activeUsers || 0);
+        if (suspEl) suspEl.textContent = String(usersSummary.suspendedUsers || 0);
+
+        const q = ($("users-search") ? $("users-search").value : "").trim().toLowerCase();
+        const st = $("users-status-filter") ? $("users-status-filter").value : "all";
+        const filtered = usersData.filter((u) => {
+          if (st !== "all" && u.status !== st) return false;
+          if (!q) return true;
+          return (
+            String(u.username || "").toLowerCase().includes(q) ||
+            String(u.email || "").toLowerCase().includes(q) ||
+            String(u.userId || "").toLowerCase().includes(q)
+          );
+        });
+
+        const tbody = $("users-tbody");
+        if (!tbody) return;
+        if (!filtered.length) {
+          tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:var(--muted); padding:28px;">No users found yet.</td></tr>`;
+          return;
+        }
+
+        tbody.innerHTML = filtered
+          .map((u) => {
+            const safeName = esc(u.username || "viewer");
+            const safeEmail = esc(u.email || "—");
+            const avatar = u.avatarUrl
+              ? `<img src="${esc(u.avatarUrl)}" alt="" style="width:26px;height:26px;border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:8px;" />`
+              : `<span style="display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--surface-2);font-size:11px;font-weight:600;margin-right:8px;">${safeName.charAt(0).toUpperCase()}</span>`;
+            const watchedTotal = (Number(u.watchedMoviesCount) || 0) + (Number(u.watchedEpisodesCount) || 0);
+            const isActive = u.status !== "suspended";
+            const badge = isActive
+              ? `<span class="badge" style="background:rgba(34,197,94,0.16);color:#4ade80;">Active</span>`
+              : `<span class="badge" style="background:rgba(248,113,113,0.16);color:#f87171;">Suspended</span>`;
+            const nextStatus = isActive ? "suspended" : "active";
+            const btnLabel = isActive ? "Suspend" : "Activate";
+            const btnCls = isActive ? "btn-danger" : "btn-ghost";
+            return `
+              <tr>
+                <td><div style="display:flex;align-items:center;">${avatar}<span>@${safeName}</span></div></td>
+                <td>${safeEmail}</td>
+                <td>${esc((u.language || "en").toUpperCase())}</td>
+                <td class="num">${Number(u.trackedCount) || 0}</td>
+                <td class="num">${watchedTotal}</td>
+                <td>${esc(formatDateShort(u.lastLoginAt))}</td>
+                <td>${esc(formatDateShort(u.createdAt))}</td>
+                <td>${badge}</td>
+                <td class="num">
+                  <button class="btn ${btnCls} btn-sm" data-toggle-user="${esc(u.userId)}" data-next-status="${nextStatus}">${btnLabel}</button>
+                </td>
+              </tr>
+            `;
+          })
+          .join("");
       }
 
       function renderPeriodSelectors() {
@@ -1066,7 +1195,27 @@
           const tab = btn.dataset.tab;
           $("tab-analytics").classList.toggle("hidden", tab !== "analytics");
           $("tab-content").classList.toggle("hidden", tab !== "content");
+          $("tab-users").classList.toggle("hidden", tab !== "users");
         });
+      });
+
+      $("users-search").addEventListener("input", renderUsers);
+      $("users-status-filter").addEventListener("change", renderUsers);
+      $("users-tbody").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-toggle-user]");
+        if (!btn) return;
+        const userId = btn.dataset.toggleUser;
+        const nextStatus = btn.dataset.nextStatus;
+        try {
+          await apiFetch("/api/admin/users/" + encodeURIComponent(userId), {
+            method: "PATCH",
+            body: JSON.stringify({ status: nextStatus })
+          });
+          showToast(nextStatus === "suspended" ? "User suspended" : "User activated");
+          await loadAll();
+        } catch (err) {
+          showToast("Error: " + err.message);
+        }
       });
 
       async function switchMonth(ym) {

@@ -67,15 +67,11 @@
       noResultsTitle: "No matches found",
       noResultsSub: "Try another title, genre, or category.",
       authSubtitle: "Track your Bongo Movies and Simulizi in one place.",
-      signInBtn: "Sign In",
-      signingIn: "Signing in...",
-      emailPlaceholder: "Email address",
-      usernameOptionalPlaceholder: "Username (optional)",
-      authErrorEmail: "Please enter a valid email address.",
-      authErrorNetwork: "Could not sign in right now. Please try again.",
+      googleNotConfigured: "Google Sign-In Client ID is not configured yet. Add ONASHOO_GOOGLE_CLIENT_ID in data.js.",
+      authErrorNetwork: "Could not sign in with Google right now. Please try again.",
       toastSaved: "Profile updated",
       toastSignedOut: "Signed out",
-      toastSignedIn: "Signed in",
+      toastSignedIn: "Signed in with Google",
       toastTracked: "Added to Home",
       toastUntracked: "Removed from Home",
       toastCaughtUp: "Marked {range} as watched",
@@ -133,15 +129,11 @@
       noResultsTitle: "Hakuna matokeo",
       noResultsSub: "Jaribu jina jingine au kategoria nyingine.",
       authSubtitle: "Fuatilia Bongo Movies na Simulizi zako sehemu moja.",
-      signInBtn: "Ingia",
-      signingIn: "Inaingia...",
-      emailPlaceholder: "Barua pepe",
-      usernameOptionalPlaceholder: "Jina la mtumiaji (hiari)",
-      authErrorEmail: "Tafadhali weka barua pepe sahihi.",
-      authErrorNetwork: "Imeshindwa kuingia sasa hivi. Tafadhali jaribu tena.",
+      googleNotConfigured: "Google Sign-In Client ID haijawekwa bado. Weka ONASHOO_GOOGLE_CLIENT_ID kwenye data.js.",
+      authErrorNetwork: "Imeshindwa kuingia kwa Google sasa hivi. Tafadhali jaribu tena.",
       toastSaved: "Wasifu umehifadhiwa",
       toastSignedOut: "Umeondoka kwenye akaunti",
-      toastSignedIn: "Umeingia",
+      toastSignedIn: "Umeingia kwa Google",
       toastTracked: "Imeongezwa Nyumbani",
       toastUntracked: "Imeondolewa Nyumbani",
       toastCaughtUp: "Zimewekwa {range} kuwa zimetazamwa",
@@ -1041,14 +1033,6 @@
     if (authOverlay) {
       authOverlay.classList.toggle("hidden", state.signedIn);
     }
-    const authEmailInput = document.getElementById("auth-email");
-    if (authEmailInput) {
-      authEmailInput.placeholder = t("emailPlaceholder");
-    }
-    const authUsernameInput = document.getElementById("auth-username");
-    if (authUsernameInput) {
-      authUsernameInput.placeholder = t("usernameOptionalPlaceholder");
-    }
   }
 
   function renderMain() {
@@ -1418,76 +1402,81 @@
       if (e.key === "Escape" && activeModal) closeModal();
     });
 
-    // Real User Sign-In Form (Cloudflare Workers + D1 /api/auth/session)
-    const authForm = document.getElementById("auth-form");
-    if (authForm) {
-      authForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const emailInput = document.getElementById("auth-email");
-        const usernameInput = document.getElementById("auth-username");
-        const errEl = document.getElementById("auth-error");
-        const submitBtn = document.getElementById("btn-auth-signin");
+    // Google-Only Sign-In (Google Identity Services -> Cloudflare Worker /api/auth/google)
+    function initGoogleSignIn() {
+      const container = document.getElementById("google-signin-container");
+      const errEl = document.getElementById("auth-error");
+      if (!container) return;
 
-        const email = (emailInput ? emailInput.value : "").trim().toLowerCase();
-        const rawUsername = (usernameInput ? usernameInput.value : "")
-          .replace(/\s+/g, "")
-          .replace(/^@+/, "")
-          .trim();
-
-        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-          if (errEl) {
-            errEl.textContent = t("authErrorEmail");
-            errEl.classList.remove("hidden");
-          }
-          if (emailInput) emailInput.focus();
-          return;
-        }
-
+      const clientId = String(window.ONASHOO_GOOGLE_CLIENT_ID || "").trim();
+      if (!clientId) {
         if (errEl) {
-          errEl.textContent = "";
-          errEl.classList.add("hidden");
+          errEl.textContent = t("googleNotConfigured");
+          errEl.classList.remove("hidden");
         }
-        if (submitBtn) {
-          submitBtn.disabled = true;
-          submitBtn.textContent = t("signingIn");
-        }
+        return;
+      }
 
-        try {
-          const apiBase = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
-          const res = await fetch(apiBase + "/api/auth/session", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              email,
-              username: rawUsername || email.split("@")[0],
-              language: state.prefs.lang
-            })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || !data.ok || !data.token) {
-            throw new Error(data.error || t("authErrorNetwork"));
+      const mountButton = () => {
+        if (!window.google || !window.google.accounts || !window.google.accounts.id) return false;
+        window.google.accounts.id.initialize({
+          client_id: clientId,
+          callback: async (response) => {
+            if (!response || !response.credential) return;
+            if (errEl) {
+              errEl.textContent = "";
+              errEl.classList.add("hidden");
+            }
+            try {
+              const apiBase = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
+              const res = await fetch(apiBase + "/api/auth/google", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  credential: response.credential,
+                  language: state.prefs.lang
+                })
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok || !data.ok || !data.token) {
+                throw new Error(data.error || t("authErrorNetwork"));
+              }
+              setSessionToken(data.token);
+              applyRemoteUser(data.user, data.expiresAt);
+              saveState(true);
+              renderAll();
+              showToast(t("toastSignedIn"));
+            } catch (err) {
+              if (errEl) {
+                errEl.textContent = err && err.message ? err.message : t("authErrorNetwork");
+                errEl.classList.remove("hidden");
+              }
+            }
           }
+        });
+        container.innerHTML = "";
+        window.google.accounts.id.renderButton(container, {
+          theme: "filled_black",
+          size: "large",
+          shape: "pill",
+          text: "continue_with",
+          width: 280
+        });
+        return true;
+      };
 
-          setSessionToken(data.token);
-          applyRemoteUser(data.user, data.expiresAt);
-          saveState(true);
-          if (emailInput) emailInput.value = "";
-          if (usernameInput) usernameInput.value = "";
-          renderAll();
-          showToast(t("toastSignedIn"));
-        } catch (err) {
-          if (errEl) {
-            errEl.textContent = err && err.message ? err.message : t("authErrorNetwork");
-            errEl.classList.remove("hidden");
+      if (!mountButton()) {
+        let attempts = 0;
+        const timer = setInterval(() => {
+          attempts += 1;
+          if (mountButton() || attempts > 30) {
+            clearInterval(timer);
           }
-        } finally {
-          if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.textContent = t("signInBtn");
-          }
-        }
-      });
+        }, 250);
+      }
     }
+
+    initGoogleSignIn();
 
     renderAll();
 

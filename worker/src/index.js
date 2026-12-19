@@ -216,7 +216,7 @@ async function handlePostEvent(request, env) {
   return json({ ok: true }, 201, request, env);
 }
 
-async function handleCreateSession(request, env) {
+async function handleGoogleAuth(request, env) {
   let body;
   try {
     body = await request.json();
@@ -224,14 +224,36 @@ async function handleCreateSession(request, env) {
     return json({ ok: false, error: "Invalid JSON body" }, 400, request, env);
   }
 
-  const email = String(body.email || "").trim().toLowerCase();
-  const username = String(body.username || (email ? email.split("@")[0] : "viewer")).trim().slice(0, 48);
-  const avatarUrl = String(body.avatar_url || "").trim().slice(0, 500);
-  const language = body.language === "sw" ? "sw" : "en";
-
-  if (!email) {
-    return json({ ok: false, error: "email is required" }, 400, request, env);
+  const credential = String(body.credential || body.id_token || "").trim();
+  if (!credential) {
+    return json({ ok: false, error: "Google credential is required" }, 400, request, env);
   }
+
+  const verifyRes = await fetch(
+    "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(credential)
+  );
+  if (!verifyRes.ok) {
+    return json({ ok: false, error: "Invalid or expired Google token" }, 401, request, env);
+  }
+
+  const payload = await verifyRes.json();
+  const email = String(payload.email || "").trim().toLowerCase();
+  const emailVerified = payload.email_verified === true || payload.email_verified === "true";
+
+  if (!email || !emailVerified) {
+    return json({ ok: false, error: "Google account email is not verified" }, 401, request, env);
+  }
+
+  if (env.GOOGLE_CLIENT_ID && payload.aud !== env.GOOGLE_CLIENT_ID) {
+    return json({ ok: false, error: "Google token audience mismatch" }, 401, request, env);
+  }
+
+  const displayName = String(payload.name || payload.given_name || email.split("@")[0])
+    .trim()
+    .slice(0, 48);
+  const defaultUsername = displayName.replace(/\s+/g, "").toLowerCase() || email.split("@")[0];
+  const avatarUrl = String(payload.picture || "").trim().slice(0, 500);
+  const language = body.language === "sw" ? "sw" : "en";
 
   const nowIso = new Date().toISOString();
   const expiresIso = isoPlusDays(SESSION_DAYS);
@@ -243,18 +265,20 @@ async function handleCreateSession(request, env) {
       `INSERT INTO users (user_id, username, email, avatar_url, language, last_login_at, session_expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-      .bind(newUserId, username, email, avatarUrl, language, nowIso, expiresIso)
+      .bind(newUserId, defaultUsername, email, avatarUrl, language, nowIso, expiresIso)
       .run();
     user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(newUserId).first();
   } else {
     if (user.status !== "active") {
       return json({ ok: false, error: "Account suspended" }, 403, request, env);
     }
+    const nextAvatar = user.avatar_url || avatarUrl;
     await env.DB.prepare(
-      `UPDATE users SET last_login_at = ?, session_expires_at = ? WHERE user_id = ?`
+      `UPDATE users SET last_login_at = ?, session_expires_at = ?, avatar_url = ? WHERE user_id = ?`
     )
-      .bind(nowIso, expiresIso, user.user_id)
+      .bind(nowIso, expiresIso, nextAvatar, user.user_id)
       .run();
+    user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(user.user_id).first();
   }
 
   const token = generateToken("ona");
@@ -273,6 +297,15 @@ async function handleCreateSession(request, env) {
       user: formatUser(user)
     },
     200,
+    request,
+    env
+  );
+}
+
+async function handleCreateSession(request, env) {
+  return json(
+    { ok: false, error: "Sign-in is only allowed with a Google account." },
+    400,
     request,
     env
   );
@@ -571,6 +604,90 @@ async function handleGetAnalytics(request, env, url) {
   );
 }
 
+async function handleAdminListUsers(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+
+  const res = await env.DB.prepare(
+    `SELECT user_id, username, email, avatar_url, language, status,
+            tracked_ids_json, watched_movie_ids_json, watched_episodes_json,
+            last_login_at, created_at
+     FROM users
+     ORDER BY last_login_at DESC, created_at DESC`
+  ).all();
+
+  const safeJson = (str, fallback) => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      return fallback;
+    }
+  };
+
+  const users = (res.results || []).map((row) => {
+    const tracked = safeJson(row.tracked_ids_json, []);
+    const watchedMovies = safeJson(row.watched_movie_ids_json, []);
+    const watchedEpsObj = safeJson(row.watched_episodes_json, {});
+    const watchedEpsCount =
+      watchedEpsObj && typeof watchedEpsObj === "object"
+        ? Object.values(watchedEpsObj).reduce(
+            (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+            0
+          )
+        : 0;
+    return {
+      userId: row.user_id,
+      username: row.username || "",
+      email: row.email || "",
+      avatarUrl: row.avatar_url || "",
+      language: row.language || "en",
+      status: row.status || "active",
+      trackedCount: Array.isArray(tracked) ? tracked.length : 0,
+      watchedMoviesCount: Array.isArray(watchedMovies) ? watchedMovies.length : 0,
+      watchedEpisodesCount: watchedEpsCount,
+      lastLoginAt: row.last_login_at || "",
+      createdAt: row.created_at || ""
+    };
+  });
+
+  const activeUsers = users.filter((u) => u.status === "active").length;
+  const suspendedUsers = users.filter((u) => u.status === "suspended").length;
+
+  return json(
+    {
+      ok: true,
+      summary: {
+        totalUsers: users.length,
+        activeUsers,
+        suspendedUsers
+      },
+      users
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminUpdateUser(request, env, path) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const userId = decodeURIComponent(path.slice("/api/admin/users/".length));
+  if (!userId) return json({ ok: false, error: "Missing user_id" }, 400, request, env);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON body" }, 400, request, env);
+  }
+
+  const status = body.status === "suspended" ? "suspended" : "active";
+  await env.DB.prepare("UPDATE users SET status = ? WHERE user_id = ?").bind(status, userId).run();
+  if (status === "suspended") {
+    await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+  }
+  return json({ ok: true, userId, status }, 200, request, env);
+}
+
 async function handleAdminListTitles(request, env) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
   const res = await env.DB.prepare("SELECT * FROM titles ORDER BY updated_at DESC").all();
@@ -695,6 +812,9 @@ export default {
       if (request.method === "POST" && path === "/api/events") {
         return await handlePostEvent(request, env);
       }
+      if (request.method === "POST" && path === "/api/auth/google") {
+        return await handleGoogleAuth(request, env);
+      }
       if (request.method === "POST" && path === "/api/auth/session") {
         return await handleCreateSession(request, env);
       }
@@ -709,6 +829,12 @@ export default {
       }
       if (request.method === "GET" && path === "/api/analytics") {
         return await handleGetAnalytics(request, env, url);
+      }
+      if (request.method === "GET" && path === "/api/admin/users") {
+        return await handleAdminListUsers(request, env);
+      }
+      if (request.method === "PATCH" && path.startsWith("/api/admin/users/")) {
+        return await handleAdminUpdateUser(request, env, path);
       }
       if (request.method === "GET" && path === "/api/admin/titles") {
         return await handleAdminListTitles(request, env);

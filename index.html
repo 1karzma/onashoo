@@ -12,6 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -67,8 +68,8 @@
       <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true"></div>
     </div>
 
-    <!-- Signed-Out Sign-In Overlay -->
-    <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-label="Sign in to Onashoo">
+    <!-- Signed-Out Google Sign-In Overlay -->
+    <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-label="Sign in with Google">
       <div class="auth-card">
         <div class="brand-lockup auth-brand">
           <svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -83,31 +84,8 @@
           <span class="brand-name">Onashoo</span>
         </div>
         <p class="auth-subtitle" data-i18n="authSubtitle">Track your Bongo Movies and Simulizi in one place.</p>
-        <form id="auth-form" class="auth-form" novalidate>
-          <input
-            id="auth-email"
-            class="auth-input"
-            type="email"
-            inputmode="email"
-            autocomplete="email"
-            required
-            placeholder="Email address"
-            aria-label="Email address"
-          />
-          <input
-            id="auth-username"
-            class="auth-input"
-            type="text"
-            autocomplete="username"
-            maxlength="48"
-            placeholder="Username (optional)"
-            aria-label="Username (optional)"
-          />
-          <div id="auth-error" class="auth-error hidden" role="alert"></div>
-          <button id="btn-auth-signin" class="btn-primary-pill auth-btn" type="submit">
-            <span data-i18n="signInBtn">Sign In</span>
-          </button>
-        </form>
+        <div id="google-signin-container" class="google-signin-container"></div>
+        <div id="auth-error" class="auth-error hidden" role="alert"></div>
       </div>
     </div>
 
