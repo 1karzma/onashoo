@@ -459,19 +459,29 @@ option {
 }
 
 .discover-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 6px;
   width: 100%;
   border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.discover-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .discover-tab {
   position: relative;
-  padding: 10px 4px;
-  font-size: 13px;
+  flex: 1 0 auto;
+  padding: 10px 6px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
   text-align: center;
+  white-space: nowrap;
   transition: color var(--ease-snap);
 }
 
@@ -489,9 +499,20 @@ option {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -1px;
+  bottom: 0;
   height: 2px;
   background-color: var(--tab-active-border);
+}
+
+@media (max-width: 380px) {
+  .discover-tabs {
+    gap: 2px;
+  }
+
+  .discover-tab {
+    padding: 10px 4px;
+    font-size: 12px;
+  }
 }
 
 /* 3-Column Poster Grid */
