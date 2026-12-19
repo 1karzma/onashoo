@@ -312,6 +312,14 @@
      State Mutations
      ======================================================================== */
 
+  function logAnalyticsEvent(payload) {
+    if (typeof window.ONASHOO_LOG_EVENT === "function") {
+      window.ONASHOO_LOG_EVENT(payload);
+    }
+  }
+
+  let searchLogTimer = null;
+
   function toggleTrack(itemId) {
     if (isTracked(itemId)) {
       state.trackedIds = state.trackedIds.filter((id) => id !== itemId);
@@ -319,6 +327,7 @@
     } else {
       state.trackedIds.unshift(itemId);
       showToast(t("toastTracked"));
+      logAnalyticsEvent({ event_type: "track", title_id: itemId });
     }
     saveState();
     renderAll();
@@ -336,6 +345,7 @@
     } else {
       state.watchedMovieIds.push(itemId);
       ensureAutoTracked(itemId);
+      logAnalyticsEvent({ event_type: "complete", title_id: itemId });
     }
     saveState();
     renderAll();
@@ -368,6 +378,12 @@
     } else {
       set.add(ep.id);
       ensureAutoTracked(itemId);
+      logAnalyticsEvent({
+        event_type: "complete",
+        title_id: itemId,
+        season: ep.season,
+        episode_number: ep.number
+      });
       if (fromUpNext) {
         showToast(t("toastEpWatched", { code: `S${ep.season} · ${ep.code}` }));
       } else if (activeModal && activeModal.type === "title" && activeModal.id === itemId) {
@@ -485,7 +501,7 @@
               </div>
             </div>
             <div class="up-next-actions">
-              <a class="icon-square-btn play-primary" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" aria-label="${esc(t("play"))} ${esc(show.title)}">
+              <a class="icon-square-btn play-primary" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" data-play-title="${esc(show.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(show.title)}">
                 ${ICONS.play}
               </a>
               <button class="icon-square-btn" type="button" data-quick-check="${esc(show.id)}" data-ep-id="${esc(ep.id)}" data-stop-prop="1" aria-label="${esc(t("markWatched"))}">
@@ -729,7 +745,7 @@
                 <div class="episode-dur">${esc(ep.duration)}</div>
               </div>
               <div class="episode-actions">
-                <a class="ep-btn" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(t("play"))} ${esc(ep.code)}">
+                <a class="ep-btn" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(ep.code)}">
                   ${ICONS.play}
                 </a>
                 <button class="ep-btn checkbox ${isChecked ? "checked" : ""}" type="button" data-toggle-ep="${esc(ep.id)}" aria-pressed="${isChecked}" aria-label="${esc(ep.code)}">
@@ -795,7 +811,7 @@
         </button>
       </div>
 
-      <a class="play-cta" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer">
+      <a class="play-cta" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}"${isSimulizi && targetEp ? ` data-play-season="${targetEp.season}" data-play-ep="${targetEp.number}"` : ""}>
         <span style="display:inline-flex;width:14px;height:14px;">${ICONS.play}</span>
         <span>${esc(playLabel)}</span>
         ${ICONS.extArrow}
@@ -1037,6 +1053,13 @@
       searchInput.addEventListener("input", (e) => {
         state.searchQuery = e.target.value;
         renderMain();
+        clearTimeout(searchLogTimer);
+        const trimmed = state.searchQuery.trim();
+        if (trimmed.length >= 3) {
+          searchLogTimer = setTimeout(() => {
+            logAnalyticsEvent({ event_type: "search", search_query: trimmed });
+          }, 900);
+        }
       });
     }
 
@@ -1297,7 +1320,19 @@
 
     renderAll();
 
-    // Sync live catalog directly from Google Sheets (no Apps Script required)
+    // Global click listener for play analytics tracking
+    document.addEventListener("click", (e) => {
+      const playLink = e.target && e.target.closest ? e.target.closest("[data-play-title]") : null;
+      if (!playLink) return;
+      logAnalyticsEvent({
+        event_type: "play",
+        title_id: playLink.getAttribute("data-play-title") || "",
+        season: playLink.getAttribute("data-play-season") ? Number(playLink.getAttribute("data-play-season")) : null,
+        episode_number: playLink.getAttribute("data-play-ep") ? Number(playLink.getAttribute("data-play-ep")) : null
+      });
+    });
+
+    // Sync live catalog from Cloudflare Workers + D1 API
     if (typeof window.ONASHOO_FETCH_LIVE_CATALOG === "function") {
       window
         .ONASHOO_FETCH_LIVE_CATALOG()

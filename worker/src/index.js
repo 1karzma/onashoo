@@ -1,0 +1,654 @@
+/**
+ * Onashoo Cloudflare Worker + D1 API
+ * Endpoints:
+ *   GET  /api/health
+ *   GET  /api/catalog                 - Public published titles + episodes
+ *   POST /api/events                  - Log play, complete, track, rate, search
+ *   POST /api/auth/session            - Create/refresh 30-day user session
+ *   GET  /api/me                      - Read authenticated user profile & state
+ *   PUT  /api/me/state                - Save authenticated user preferences & watch history
+ *   POST /api/auth/logout             - Revoke current session token
+ *   GET  /api/analytics               - [Admin] Daily/Weekly/Monthly/All-Time insights
+ *   GET  /api/admin/titles            - [Admin] List all titles (including drafts)
+ *   POST /api/admin/titles            - [Admin] Create or update a title
+ *   DELETE /api/admin/titles/:id      - [Admin] Delete a title
+ *   POST /api/admin/episodes          - [Admin] Create or update an episode
+ *   DELETE /api/admin/episodes/:id    - [Admin] Delete an episode
+ */
+
+const SESSION_DAYS = 30;
+const VALID_AUDIO = new Set([
+  "Swahili",
+  "Swahili · EN",
+  "English",
+  "Swahili · Sub EN",
+  "Other"
+]);
+const VALID_EVENTS = new Set(["play", "complete", "track", "rate", "search"]);
+
+function corsHeaders(request, env) {
+  const origin = request.headers.get("Origin") || "*";
+  const allowed = (env.ALLOWED_ORIGINS || "*").trim();
+  let allowOrigin = "*";
+  if (allowed !== "*") {
+    const list = allowed.split(",").map((s) => s.trim()).filter(Boolean);
+    allowOrigin = list.includes(origin) ? origin : list[0] || "*";
+  }
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Key",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200, request, env) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...corsHeaders(request, env)
+    }
+  });
+}
+
+function requireAdmin(request, env) {
+  if (!env.ADMIN_KEY) return false;
+  const provided = request.headers.get("X-Admin-Key") || "";
+  return provided.length > 0 && provided === env.ADMIN_KEY;
+}
+
+function generateToken(prefix = "tok") {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${prefix}_${hex}`;
+}
+
+function isoPlusDays(days) {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+async function getAuthedUser(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const token = auth.slice(7).trim();
+  if (!token) return null;
+
+  const row = await env.DB.prepare(
+    `SELECT s.token, s.expires_at, u.*
+     FROM sessions s
+     JOIN users u ON u.user_id = s.user_id
+     WHERE s.token = ?`
+  )
+    .bind(token)
+    .first();
+
+  if (!row) return null;
+  if (row.status !== "active" || new Date(row.expires_at).getTime() <= Date.now()) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+    return null;
+  }
+  return row;
+}
+
+async function handleGetCatalog(request, env) {
+  const [titlesRes, episodesRes, ratingsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, title, type, genre, year, rating, trending, creator, audio,
+              runtime, play_url, poster_url, synopsis, status
+       FROM titles
+       WHERE status = 'published'
+       ORDER BY trending DESC, year DESC, title ASC`
+    ).all(),
+    env.DB.prepare(
+      `SELECT id, title_id, season, episode_number, episode_title, duration, play_url
+       FROM episodes
+       WHERE status = 'published'
+       ORDER BY title_id ASC, season ASC, episode_number ASC`
+    ).all(),
+    env.DB.prepare(
+      `SELECT title_id, ROUND(AVG(score), 1) AS avg_score, COUNT(*) AS vote_count
+       FROM user_ratings
+       GROUP BY title_id`
+    ).all()
+  ]);
+
+  const ratingMap = new Map();
+  for (const r of ratingsRes.results || []) {
+    ratingMap.set(r.title_id, { avg: String(r.avg_score), votes: r.vote_count });
+  }
+
+  const epMap = new Map();
+  for (const ep of episodesRes.results || []) {
+    if (!epMap.has(ep.title_id)) epMap.set(ep.title_id, new Map());
+    const seasons = epMap.get(ep.title_id);
+    if (!seasons.has(ep.season)) seasons.set(ep.season, []);
+    seasons.get(ep.season).push({
+      id: `s${ep.season}e${ep.episode_number}`,
+      season: ep.season,
+      number: ep.episode_number,
+      code: `E${String(ep.episode_number).padStart(2, "0")}`,
+      title: ep.episode_title,
+      duration: ep.duration || "",
+      playUrl: ep.play_url || ""
+    });
+  }
+
+  const catalog = (titlesRes.results || []).map((row) => {
+    const liveRating = ratingMap.get(row.id);
+    const effectiveRating = liveRating ? liveRating.avg : (row.rating || "").trim();
+
+    const item = {
+      id: row.id,
+      title: row.title,
+      type: row.type,
+      genre: row.genre || "",
+      year: row.year,
+      rating: effectiveRating,
+      ratingVotes: liveRating ? liveRating.votes : 0,
+      trending: Boolean(row.trending),
+      creator: row.creator || "",
+      audio: row.audio || "Swahili",
+      posterUrl: row.poster_url || "",
+      synopsis: row.synopsis || ""
+    };
+
+    if (row.type === "simulizi") {
+      const seasonsMap = epMap.get(row.id) || new Map();
+      const sortedSeasons = Array.from(seasonsMap.keys()).sort((a, b) => a - b);
+      item.seasons = sortedSeasons.map((sNum) => ({
+        season: sNum,
+        episodes: seasonsMap.get(sNum)
+      }));
+    } else {
+      item.runtime = row.runtime || "";
+      item.playUrl = row.play_url || "";
+    }
+    return item;
+  });
+
+  return json({ ok: true, count: catalog.length, catalog }, 200, request, env);
+}
+
+async function handlePostEvent(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON body" }, 400, request, env);
+  }
+
+  const eventType = String(body.event_type || "").trim().toLowerCase();
+  if (!VALID_EVENTS.has(eventType)) {
+    return json({ ok: false, error: "Invalid event_type" }, 400, request, env);
+  }
+
+  const authed = await getAuthedUser(request, env);
+  const userId = authed ? authed.user_id : String(body.user_id || "guest").slice(0, 64);
+  const titleId = String(body.title_id || "").trim().slice(0, 120);
+  const season = body.season != null ? Number(body.season) || null : null;
+  const episodeNumber = body.episode_number != null ? Number(body.episode_number) || null : null;
+  const watchMinutes = Math.max(0, Math.min(600, Number(body.watch_minutes) || 0));
+  const searchQuery = String(body.search_query || "").trim().slice(0, 160);
+
+  if (eventType === "rate" && titleId && body.score != null) {
+    const score = Number(body.score);
+    if (score >= 1 && score <= 10) {
+      await env.DB.prepare(
+        `INSERT INTO user_ratings (user_id, title_id, score, updated_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(user_id, title_id) DO UPDATE SET score = excluded.score, updated_at = datetime('now')`
+      )
+        .bind(userId, titleId, score)
+        .run();
+    }
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO watch_events
+      (event_date, timestamp, user_id, event_type, title_id, season, episode_number, watch_minutes, search_query)
+     VALUES (date('now'), datetime('now'), ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(userId, eventType, titleId, season, episodeNumber, watchMinutes, searchQuery)
+    .run();
+
+  return json({ ok: true }, 201, request, env);
+}
+
+async function handleCreateSession(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON body" }, 400, request, env);
+  }
+
+  const email = String(body.email || "").trim().toLowerCase();
+  const username = String(body.username || (email ? email.split("@")[0] : "viewer")).trim().slice(0, 48);
+  const avatarUrl = String(body.avatar_url || "").trim().slice(0, 500);
+  const language = body.language === "sw" ? "sw" : "en";
+
+  if (!email) {
+    return json({ ok: false, error: "email is required" }, 400, request, env);
+  }
+
+  const nowIso = new Date().toISOString();
+  const expiresIso = isoPlusDays(SESSION_DAYS);
+
+  let user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
+  if (!user) {
+    const newUserId = generateToken("usr").slice(0, 18);
+    await env.DB.prepare(
+      `INSERT INTO users (user_id, username, email, avatar_url, language, last_login_at, session_expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(newUserId, username, email, avatarUrl, language, nowIso, expiresIso)
+      .run();
+    user = await env.DB.prepare("SELECT * FROM users WHERE user_id = ?").bind(newUserId).first();
+  } else {
+    if (user.status !== "active") {
+      return json({ ok: false, error: "Account suspended" }, 403, request, env);
+    }
+    await env.DB.prepare(
+      `UPDATE users SET last_login_at = ?, session_expires_at = ? WHERE user_id = ?`
+    )
+      .bind(nowIso, expiresIso, user.user_id)
+      .run();
+  }
+
+  const token = generateToken("ona");
+  await env.DB.prepare(
+    `INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)`
+  )
+    .bind(token, user.user_id, expiresIso)
+    .run();
+
+  return json(
+    {
+      ok: true,
+      token,
+      expiresAt: expiresIso,
+      sessionDays: SESSION_DAYS,
+      user: formatUser(user)
+    },
+    200,
+    request,
+    env
+  );
+}
+
+function formatUser(row) {
+  const safeParse = (str, fallback) => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    userId: row.user_id,
+    username: row.username,
+    email: row.email,
+    avatarUrl: row.avatar_url || "",
+    prefs: {
+      lang: row.language || "en",
+      episodeReminders: Boolean(row.episode_reminders),
+      autoTrackWatched: Boolean(row.auto_track_watched)
+    },
+    trackedIds: safeParse(row.tracked_ids_json, []),
+    watchedMovieIds: safeParse(row.watched_movie_ids_json, []),
+    watchedEpisodes: safeParse(row.watched_episodes_json, {})
+  };
+}
+
+async function handleGetMe(request, env) {
+  const user = await getAuthedUser(request, env);
+  if (!user) return json({ ok: false, error: "Unauthorized or session expired" }, 401, request, env);
+  return json({ ok: true, expiresAt: user.expires_at, user: formatUser(user) }, 200, request, env);
+}
+
+async function handleUpdateMeState(request, env) {
+  const user = await getAuthedUser(request, env);
+  if (!user) return json({ ok: false, error: "Unauthorized or session expired" }, 401, request, env);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON body" }, 400, request, env);
+  }
+
+  const username = body.username ? String(body.username).trim().slice(0, 48) : user.username;
+  const avatarUrl = body.avatarUrl !== undefined ? String(body.avatarUrl).trim().slice(0, 500) : user.avatar_url;
+  const language = body.prefs && body.prefs.lang === "sw" ? "sw" : body.prefs && body.prefs.lang === "en" ? "en" : user.language;
+  const episodeReminders = body.prefs && body.prefs.episodeReminders !== undefined ? (body.prefs.episodeReminders ? 1 : 0) : user.episode_reminders;
+  const autoTrackWatched = body.prefs && body.prefs.autoTrackWatched !== undefined ? (body.prefs.autoTrackWatched ? 1 : 0) : user.auto_track_watched;
+  const trackedJson = Array.isArray(body.trackedIds) ? JSON.stringify(body.trackedIds) : user.tracked_ids_json;
+  const watchedMoviesJson = Array.isArray(body.watchedMovieIds) ? JSON.stringify(body.watchedMovieIds) : user.watched_movie_ids_json;
+  const watchedEpsJson = body.watchedEpisodes && typeof body.watchedEpisodes === "object" ? JSON.stringify(body.watchedEpisodes) : user.watched_episodes_json;
+
+  await env.DB.prepare(
+    `UPDATE users
+     SET username = ?, avatar_url = ?, language = ?, episode_reminders = ?,
+         auto_track_watched = ?, tracked_ids_json = ?, watched_movie_ids_json = ?,
+         watched_episodes_json = ?
+     WHERE user_id = ?`
+  )
+    .bind(
+      username,
+      avatarUrl,
+      language,
+      episodeReminders,
+      autoTrackWatched,
+      trackedJson,
+      watchedMoviesJson,
+      watchedEpsJson,
+      user.user_id
+    )
+    .run();
+
+  return json({ ok: true }, 200, request, env);
+}
+
+async function handleLogout(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  if (auth.startsWith("Bearer ")) {
+    const token = auth.slice(7).trim();
+    if (token) {
+      await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+    }
+  }
+  return json({ ok: true }, 200, request, env);
+}
+
+async function handleGetAnalytics(request, env) {
+  if (!requireAdmin(request, env)) {
+    return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  }
+
+  const [kpiRow, showsRes, formatRes, searchRes, genreEventsRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+        SUM(CASE WHEN event_type = 'play' AND event_date = date('now') THEN 1 ELSE 0 END) AS plays_today,
+        SUM(CASE WHEN event_type = 'play' AND event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
+        SUM(CASE WHEN event_type = 'play' AND event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
+        SUM(CASE WHEN event_type = 'complete' THEN 1 ELSE 0 END) AS total_completions,
+        ROUND(COALESCE(SUM(watch_minutes), 0) / 60.0, 1) AS total_watch_hours
+       FROM watch_events`
+    ).first(),
+    env.DB.prepare(
+      `SELECT
+        t.id, t.title, t.type, t.genre,
+        SUM(CASE WHEN e.event_type = 'play' AND e.event_date = date('now') THEN 1 ELSE 0 END) AS plays_today,
+        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
+        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN e.event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
+        SUM(CASE WHEN e.event_type = 'complete' THEN 1 ELSE 0 END) AS completions,
+        SUM(CASE WHEN e.event_type = 'track' THEN 1 ELSE 0 END) AS tracks
+       FROM titles t
+       LEFT JOIN watch_events e ON e.title_id = t.id
+       GROUP BY t.id
+       ORDER BY plays_all_time DESC, plays_30d DESC, t.title ASC`
+    ).all(),
+    env.DB.prepare(
+      `SELECT
+        t.type AS format,
+        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-6 days') THEN 1 ELSE 0 END) AS plays_7d,
+        SUM(CASE WHEN e.event_type = 'play' AND e.event_date >= date('now', '-29 days') THEN 1 ELSE 0 END) AS plays_30d,
+        SUM(CASE WHEN e.event_type = 'play' THEN 1 ELSE 0 END) AS plays_all_time,
+        SUM(CASE WHEN e.event_type = 'complete' THEN 1 ELSE 0 END) AS completions
+       FROM titles t
+       LEFT JOIN watch_events e ON e.title_id = t.id
+       GROUP BY t.type`
+    ).all(),
+    env.DB.prepare(
+      `SELECT LOWER(TRIM(search_query)) AS query, COUNT(*) AS count
+       FROM watch_events
+       WHERE event_type = 'search' AND TRIM(search_query) != ''
+       GROUP BY LOWER(TRIM(search_query))
+       ORDER BY count DESC
+       LIMIT 25`
+    ).all(),
+    env.DB.prepare(
+      `SELECT e.event_type, e.event_date, t.genre
+       FROM watch_events e
+       JOIN titles t ON t.id = e.title_id
+       WHERE e.event_type IN ('play', 'complete')`
+    ).all()
+  ]);
+
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const d7Str = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+  const d30Str = new Date(now.getTime() - 29 * 86400000).toISOString().slice(0, 10);
+
+  const genreStats = new Map();
+  let totalGenrePlays = 0;
+
+  for (const row of genreEventsRes.results || []) {
+    const parts = String(row.genre || "")
+      .split(/[·,/|]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const g of parts) {
+      if (!genreStats.has(g)) {
+        genreStats.set(g, { genre: g, plays_today: 0, plays_7d: 0, plays_30d: 0, plays_all_time: 0, completions: 0 });
+      }
+      const stat = genreStats.get(g);
+      if (row.event_type === "play") {
+        stat.plays_all_time += 1;
+        totalGenrePlays += 1;
+        if (row.event_date === todayStr) stat.plays_today += 1;
+        if (row.event_date >= d7Str) stat.plays_7d += 1;
+        if (row.event_date >= d30Str) stat.plays_30d += 1;
+      } else if (row.event_type === "complete") {
+        stat.completions += 1;
+      }
+    }
+  }
+
+  const genres = Array.from(genreStats.values())
+    .map((g) => ({
+      ...g,
+      share_pct: totalGenrePlays > 0 ? Math.round((g.plays_all_time / totalGenrePlays) * 1000) / 10 : 0
+    }))
+    .sort((a, b) => b.plays_all_time - a.plays_all_time);
+
+  const shows = (showsRes.results || []).map((s) => ({
+    ...s,
+    completion_rate_pct: s.plays_all_time > 0 ? Math.round((s.completions / s.plays_all_time) * 1000) / 10 : 0
+  }));
+
+  const formats = (formatRes.results || []).map((f) => ({
+    ...f,
+    completion_rate_pct: f.plays_all_time > 0 ? Math.round((f.completions / f.plays_all_time) * 1000) / 10 : 0
+  }));
+
+  return json(
+    {
+      ok: true,
+      generatedAt: now.toISOString(),
+      kpis: kpiRow || {},
+      shows,
+      genres,
+      formats,
+      topSearches: searchRes.results || []
+    },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminListTitles(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const res = await env.DB.prepare("SELECT * FROM titles ORDER BY updated_at DESC").all();
+  return json({ ok: true, titles: res.results || [] }, 200, request, env);
+}
+
+async function handleAdminUpsertTitle(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let b;
+  try {
+    b = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400, request, env);
+  }
+  const id = String(b.id || "").trim();
+  const title = String(b.title || "").trim();
+  const type = b.type === "simulizi" ? "simulizi" : "bongo";
+  if (!id || !title) return json({ ok: false, error: "id and title are required" }, 400, request, env);
+
+  const audio = VALID_AUDIO.has(b.audio) ? b.audio : "Swahili";
+  const status = ["published", "draft", "archived"].includes(b.status) ? b.status : "published";
+
+  await env.DB.prepare(
+    `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       type = excluded.type,
+       genre = excluded.genre,
+       year = excluded.year,
+       rating = excluded.rating,
+       trending = excluded.trending,
+       creator = excluded.creator,
+       audio = excluded.audio,
+       runtime = excluded.runtime,
+       play_url = excluded.play_url,
+       poster_url = excluded.poster_url,
+       synopsis = excluded.synopsis,
+       status = excluded.status,
+       updated_at = datetime('now')`
+  )
+    .bind(
+      id,
+      title,
+      type,
+      String(b.genre || "").trim(),
+      Number(b.year) || new Date().getFullYear(),
+      b.rating !== undefined && b.rating !== null ? String(b.rating).trim() : "",
+      b.trending ? 1 : 0,
+      String(b.creator || "").trim(),
+      audio,
+      String(b.runtime || "").trim(),
+      String(b.play_url || "").trim(),
+      String(b.poster_url || "").trim(),
+      String(b.synopsis || "").trim(),
+      status
+    )
+    .run();
+
+  return json({ ok: true, id }, 200, request, env);
+}
+
+async function handleAdminListEpisodes(request, env, url) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const titleId = (url.searchParams.get("title_id") || "").trim();
+  const res = titleId
+    ? await env.DB.prepare(
+        "SELECT * FROM episodes WHERE title_id = ? ORDER BY season ASC, episode_number ASC"
+      ).bind(titleId).all()
+    : await env.DB.prepare(
+        "SELECT * FROM episodes ORDER BY title_id ASC, season ASC, episode_number ASC"
+      ).all();
+  return json({ ok: true, episodes: res.results || [] }, 200, request, env);
+}
+
+async function handleAdminUpsertEpisode(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let b;
+  try {
+    b = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400, request, env);
+  }
+  const titleId = String(b.title_id || "").trim();
+  const season = Number(b.season) || 1;
+  const epNum = Number(b.episode_number) || 1;
+  const epTitle = String(b.episode_title || `Episode ${epNum}`).trim();
+  const status = b.status === "draft" ? "draft" : "published";
+  if (!titleId) return json({ ok: false, error: "title_id is required" }, 400, request, env);
+
+  await env.DB.prepare(
+    `INSERT INTO episodes (title_id, season, episode_number, episode_title, duration, play_url, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(title_id, season, episode_number) DO UPDATE SET
+       episode_title = excluded.episode_title,
+       duration = excluded.duration,
+       play_url = excluded.play_url,
+       status = excluded.status`
+  )
+    .bind(titleId, season, epNum, epTitle, String(b.duration || "").trim(), String(b.play_url || "").trim(), status)
+    .run();
+
+  return json({ ok: true }, 200, request, env);
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    try {
+      if (request.method === "GET" && path === "/api/health") {
+        return json({ ok: true, service: "onashoo-api", db: "d1" }, 200, request, env);
+      }
+      if (request.method === "GET" && path === "/api/catalog") {
+        return await handleGetCatalog(request, env);
+      }
+      if (request.method === "POST" && path === "/api/events") {
+        return await handlePostEvent(request, env);
+      }
+      if (request.method === "POST" && path === "/api/auth/session") {
+        return await handleCreateSession(request, env);
+      }
+      if (request.method === "GET" && path === "/api/me") {
+        return await handleGetMe(request, env);
+      }
+      if (request.method === "PUT" && path === "/api/me/state") {
+        return await handleUpdateMeState(request, env);
+      }
+      if (request.method === "POST" && path === "/api/auth/logout") {
+        return await handleLogout(request, env);
+      }
+      if (request.method === "GET" && path === "/api/analytics") {
+        return await handleGetAnalytics(request, env);
+      }
+      if (request.method === "GET" && path === "/api/admin/titles") {
+        return await handleAdminListTitles(request, env);
+      }
+      if (request.method === "POST" && path === "/api/admin/titles") {
+        return await handleAdminUpsertTitle(request, env);
+      }
+      if (request.method === "DELETE" && path.startsWith("/api/admin/titles/")) {
+        if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+        const id = decodeURIComponent(path.slice("/api/admin/titles/".length));
+        await env.DB.prepare("DELETE FROM titles WHERE id = ?").bind(id).run();
+        return json({ ok: true, deleted: id }, 200, request, env);
+      }
+      if (request.method === "GET" && path === "/api/admin/episodes") {
+        return await handleAdminListEpisodes(request, env, url);
+      }
+      if (request.method === "POST" && path === "/api/admin/episodes") {
+        return await handleAdminUpsertEpisode(request, env);
+      }
+      if (request.method === "DELETE" && path.startsWith("/api/admin/episodes/")) {
+        if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+        const id = Number(path.slice("/api/admin/episodes/".length));
+        await env.DB.prepare("DELETE FROM episodes WHERE id = ?").bind(id).run();
+        return json({ ok: true, deleted: id }, 200, request, env);
+      }
+
+      return json({ ok: false, error: "Not found" }, 404, request, env);
+    } catch (err) {
+      return json({ ok: false, error: err && err.message ? err.message : "Internal error" }, 500, request, env);
+    }
+  }
+};

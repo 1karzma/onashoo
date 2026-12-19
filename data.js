@@ -454,12 +454,12 @@
   ];
 
   /* ========================================================================
-     Direct Google Sheets Live Database Connector (No Apps Script Required)
-     Just set Google Sheet sharing to "Anyone with the link -> Viewer".
+     Cloudflare Workers + D1 Live API Connector
+     Set ONASHOO_API_BASE to your deployed Worker URL (e.g. https://onashoo-api.<subdomain>.workers.dev)
      ======================================================================== */
 
-  const SHEET_ID = "13rkULm6bcLsMARhSuGMmjLt910V7osAjL9OPsXruo24";
-  const LIVE_CACHE_KEY = "onashoo_live_catalog_v1";
+  const API_BASE = "https://onashoo-api.1archarisma.workers.dev";
+  const LIVE_CACHE_KEY = "onashoo_live_catalog_d1_v1";
 
   const FALLBACK_PALETTES = [
     { c1: "#25313d", c2: "#16191d", accent: "#6ea4d8", motif: "horizon" },
@@ -477,160 +477,29 @@
     return h % len;
   }
 
-  function normalizePosterUrl(url) {
-    if (!url) return "";
-    const trimmed = String(url).trim();
-    if (!trimmed) return "";
-    const match =
-      trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
-      trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-    if (match && trimmed.indexOf("drive.google.com") !== -1) {
-      return "https://lh3.googleusercontent.com/d/" + match[1];
-    }
-    return trimmed;
+  function hydrateCatalogItem(item) {
+    const palette = FALLBACK_PALETTES[hashIndex(item.id || "x", FALLBACK_PALETTES.length)];
+    const posterUrl = item.posterUrl ? String(item.posterUrl).trim() : "";
+    return {
+      ...item,
+      rating:
+        item.rating !== null && item.rating !== undefined
+          ? String(item.rating).trim()
+          : "",
+      poster:
+        posterUrl ||
+        makePoster({
+          title: item.title || "Untitled",
+          subtitle: item.type === "simulizi" ? "Simulizi" : "Bongo Movie",
+          ...palette
+        })
+    };
   }
 
-  function parseGvizJson(rawText) {
-    const start = rawText.indexOf("{");
-    const end = rawText.lastIndexOf("}");
-    if (start === -1 || end === -1) return [];
-    const parsed = JSON.parse(rawText.slice(start, end + 1));
-    if (!parsed || !parsed.table) return [];
-
-    const cols = parsed.table.cols || [];
-    const rows = parsed.table.rows || [];
-    let headers = cols.map((c) => String(c.label || "").trim().toLowerCase());
-    let startIdx = 0;
-
-    // If GViz left col labels blank and put headers in row 0, read headers from row 0
-    const nonEmptyHeaders = headers.filter(Boolean).length;
-    if (nonEmptyHeaders < 2 && rows.length > 0) {
-      headers = (rows[0].c || []).map((cell) =>
-        cell && cell.v != null ? String(cell.v).trim().toLowerCase() : ""
-      );
-      startIdx = 1;
-    }
-
-    const objects = [];
-    for (let i = startIdx; i < rows.length; i++) {
-      const cells = rows[i].c || [];
-      const obj = {};
-      let hasAny = false;
-      for (let j = 0; j < headers.length; j++) {
-        const key = headers[j];
-        if (!key) continue;
-        const cell = cells[j];
-        let val = "";
-        if (cell && cell.v !== null && cell.v !== undefined) {
-          val = typeof cell.v === "boolean" ? cell.v : cell.f != null && typeof cell.v === "number" ? cell.f : cell.v;
-          if (String(val).trim() !== "") hasAny = true;
-        }
-        obj[key] = val;
-      }
-      if (hasAny) objects.push(obj);
-    }
-    return objects;
-  }
-
-  async function fetchSheetTab(tabName) {
-    const url =
-      "https://docs.google.com/spreadsheets/d/" +
-      encodeURIComponent(SHEET_ID) +
-      "/gviz/tq?tqx=out:json&headers=1&sheet=" +
-      encodeURIComponent(tabName);
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) throw new Error("Sheet fetch failed: " + res.status);
-    const text = await res.text();
-    if (text.indexOf("google.visualization.Query.setResponse") === -1) {
-      throw new Error("Sheet is not publicly accessible yet");
-    }
-    return parseGvizJson(text);
-  }
-
-  function buildCatalogFromRows(titleRows, episodeRows) {
-    const episodesByTitle = {};
-
-    episodeRows.forEach((row) => {
-      const status = String(row.status || "published").trim().toLowerCase();
-      const titleId = String(row.title_id || "").trim();
-      if (!titleId || status !== "published") return;
-
-      const seasonNum = Number(row.season) || 1;
-      const epNum = Number(row.episode_number) || 1;
-
-      if (!episodesByTitle[titleId]) episodesByTitle[titleId] = {};
-      if (!episodesByTitle[titleId][seasonNum]) episodesByTitle[titleId][seasonNum] = [];
-
-      episodesByTitle[titleId][seasonNum].push({
-        id: "s" + seasonNum + "e" + epNum,
-        season: seasonNum,
-        number: epNum,
-        code: "E" + String(epNum).padStart(2, "0"),
-        title: String(row.episode_title || "Episode " + epNum).trim(),
-        duration: String(row.duration || "").trim(),
-        playUrl: String(row.play_url || "").trim()
-      });
-    });
-
-    const catalog = [];
-    titleRows.forEach((row) => {
-      const status = String(row.status || "published").trim().toLowerCase();
-      const id = String(row.id || "").trim();
-      const title = String(row.title || "").trim();
-      if (!id || !title || status !== "published") return;
-
-      const typeRaw = String(row.type || "bongo").trim().toLowerCase();
-      const type = typeRaw === "simulizi" ? "simulizi" : "bongo";
-      const trendingVal = String(row.trending || "").trim().toUpperCase();
-      const palette = FALLBACK_PALETTES[hashIndex(id, FALLBACK_PALETTES.length)];
-      const rawPoster = normalizePosterUrl(row.poster_url);
-
-      const item = {
-        id,
-        title,
-        type,
-        genre: String(row.genre || "").trim(),
-        year: Number(row.year) || new Date().getFullYear(),
-        rating:
-          row.rating !== "" && row.rating !== null && row.rating !== undefined
-            ? String(row.rating).trim()
-            : "",
-        trending: row.trending === true || trendingVal === "TRUE",
-        creator: String(row.creator || "").trim(),
-        audio: String(row.audio || "Swahili").trim(),
-        poster:
-          rawPoster ||
-          makePoster({
-            title,
-            subtitle: type === "simulizi" ? "Simulizi" : "Bongo Movie",
-            ...palette
-          }),
-        synopsis: String(row.synopsis || "").trim()
-      };
-
-      if (type === "simulizi") {
-        const seasonMap = episodesByTitle[id] || {};
-        const seasonNums = Object.keys(seasonMap)
-          .map(Number)
-          .sort((a, b) => a - b);
-        item.seasons = seasonNums.map((sNum) => ({
-          season: sNum,
-          episodes: seasonMap[sNum].sort((a, b) => a.number - b.number)
-        }));
-      } else {
-        item.runtime = String(row.runtime || "").trim();
-        item.playUrl = String(row.play_url || "").trim();
-      }
-
-      catalog.push(item);
-    });
-
-    return catalog;
-  }
-
-  window.ONASHOO_SHEET_ID = SHEET_ID;
+  window.ONASHOO_API_BASE = API_BASE;
 
   window.ONASHOO_GET_CACHED_CATALOG = function () {
+    if (!API_BASE) return null;
     try {
       const raw = localStorage.getItem(LIVE_CACHE_KEY);
       if (!raw) return null;
@@ -642,19 +511,40 @@
   };
 
   window.ONASHOO_FETCH_LIVE_CATALOG = async function () {
-    const [titleRows, episodeRows] = await Promise.all([
-      fetchSheetTab("Titles"),
-      fetchSheetTab("Episodes")
-    ]);
-    const liveCatalog = buildCatalogFromRows(titleRows, episodeRows);
-    if (liveCatalog.length > 0) {
+    if (!API_BASE) return null;
+    const res = await fetch(API_BASE.replace(/\/+$/, "") + "/api/catalog", {
+      cache: "no-store"
+    });
+    if (!res.ok) throw new Error("Catalog API failed: " + res.status);
+    const data = await res.json();
+    const rows = Array.isArray(data && data.catalog) ? data.catalog : [];
+    const hydrated = rows.map(hydrateCatalogItem);
+    if (hydrated.length > 0) {
       try {
-        localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(liveCatalog));
+        localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(hydrated));
       } catch {
         // Ignore storage quota errors
       }
-      return liveCatalog;
+      return hydrated;
     }
     return null;
+  };
+
+  window.ONASHOO_LOG_EVENT = function (payload) {
+    if (!API_BASE || !payload || !payload.event_type) return;
+    const endpoint = API_BASE.replace(/\/+$/, "") + "/api/events";
+    const headers = { "Content-Type": "application/json" };
+    try {
+      const token = localStorage.getItem("onashoo_session_token");
+      if (token) headers.Authorization = "Bearer " + token;
+    } catch {
+      // Ignore storage errors
+    }
+    fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      keepalive: true
+    }).catch(() => {});
   };
 })();
