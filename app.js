@@ -26,6 +26,13 @@
       newTab: "New",
       trending: "Trending",
       upNext: "Up Next",
+      watchNext: "WATCH NEXT",
+      markSeen: "Mark Seen",
+      unwatchedCount: "{count} Unwatched",
+      unwatched: "Unwatched",
+      watchedLabel: "Watched",
+      movieTag: "MOVIE",
+      simuliziTag: "SIMULIZI",
       nextEpisode: "Next Episode",
       searchPlaceholder: "Search Bongo movies, simulizi...",
       tracked: "Tracked",
@@ -93,6 +100,13 @@
       newTab: "Mpya",
       trending: "Zinazovuma",
       upNext: "Inayofuata",
+      watchNext: "TAZAMA INAYOFUATA",
+      markSeen: "Tayari",
+      unwatchedCount: "{count} Hazijatazamwa",
+      unwatched: "Haijatazamwa",
+      watchedLabel: "Imetazamwa",
+      movieTag: "FILAMU",
+      simuliziTag: "SIMULIZI",
       nextEpisode: "Sehemu Inayofuata",
       searchPlaceholder: "Tafuta Bongo movies, simulizi...",
       tracked: "Zinazofuatiliwa",
@@ -451,7 +465,9 @@
     extArrow: `<svg class="ext-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="9 7 17 7 17 15"/></svg>`,
     search: `<svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.2"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>`,
     chevronDown: `<svg class="season-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`,
+    chevronLeft: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`,
     chevronRight: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>`,
+    moreDots: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>`,
     user: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="8.5" r="4"/><path d="M4.5 20c.9-3.8 3.9-5.8 7.5-5.8s6.6 2 7.5 5.8H4.5z"/></svg>`,
     bell: `<svg class="settings-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8.5-3 8.5h18s-3-1.5-3-8.5"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>`,
     checkCircle: `<svg class="settings-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 15.8 9.8"/></svg>`,
@@ -603,10 +619,16 @@
   }
 
   /* ========================================================================
-     Render: Home Page
+     Render: Home Page (Watch Next Carousel + Poster Queue Rail)
      ======================================================================== */
 
-  function renderHome() {
+  let selectedWatchNextId = null;
+
+  function pad2(n) {
+    return String(Number(n) || 0).padStart(2, "0");
+  }
+
+  function getHomeQueueItems() {
     const filter = state.homeFilter;
     const trackedItems = state.trackedIds
       .map((id) => getItem(id))
@@ -617,15 +639,25 @@
         return true;
       });
 
-    const upNextShows = trackedItems.filter((item) => {
-      if (item.type !== "simulizi") return false;
-      const prog = getSimuliziProgress(item);
-      return Boolean(prog.nextEp);
+    // Prioritize unwatched items first, then completed tracked items
+    const unwatched = [];
+    const completed = [];
+    trackedItems.forEach((item) => {
+      if (item.type === "simulizi") {
+        const prog = getSimuliziProgress(item);
+        if (prog.nextEp) unwatched.push(item);
+        else completed.push(item);
+      } else {
+        if (!isMovieWatched(item.id)) unwatched.push(item);
+        else completed.push(item);
+      }
     });
+    return [...unwatched, ...completed];
+  }
 
-    // Tracked poster-only items (Bongo movies + completed Simulizi)
-    const upNextIds = new Set(upNextShows.map((s) => s.id));
-    const posterOnlyItems = trackedItems.filter((item) => !upNextIds.has(item.id));
+  function renderHome() {
+    const filter = state.homeFilter;
+    const queue = getHomeQueueItems();
 
     let html = `
       <div class="segmented-bar" role="tablist" aria-label="Home Filter">
@@ -635,65 +667,7 @@
       </div>
     `;
 
-    if (upNextShows.length > 0) {
-      html += `<div class="section-label">${esc(t("upNext"))}</div>`;
-      html += `<div class="up-next-list">`;
-      upNextShows.forEach((show) => {
-        const prog = getSimuliziProgress(show);
-        const ep = prog.nextEp;
-        const metaText = `S${ep.season} · ${ep.code} · ${t("nextEpisode")}`;
-        const ytId = getYouTubeVideoId(ep.playUrl);
-        const thumbSrc = ytId
-          ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
-          : show.poster;
-        html += `
-          <article class="up-next-card" data-open-title="${esc(show.id)}">
-            <div class="up-next-thumb">
-              <img src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(show.poster)}"` : ""} alt="${esc(show.title)} · ${esc(ep.code)}" loading="lazy" />
-            </div>
-            <div class="up-next-body">
-              <div class="up-next-title">${esc(show.title)}</div>
-              <div class="up-next-meta">${esc(metaText)}</div>
-              <div class="progress-track">
-                <div class="progress-fill" style="width: ${Math.max(8, prog.pct)}%"></div>
-              </div>
-            </div>
-            <div class="up-next-actions">
-              <a class="icon-square-btn play-primary" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" data-play-title="${esc(show.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(show.title)}">
-                ${ICONS.play}
-              </a>
-              <button class="icon-square-btn" type="button" data-quick-check="${esc(show.id)}" data-ep-id="${esc(ep.id)}" data-stop-prop="1" aria-label="${esc(t("markWatched"))}">
-                ${ICONS.check}
-              </button>
-            </div>
-          </article>
-        `;
-      });
-      html += `</div>`;
-    }
-
-    // Tracked poster-only grid — NO section heading, NO titles beneath posters
-    if (posterOnlyItems.length > 0) {
-      html += `<div class="poster-grid">`;
-      posterOnlyItems.forEach((item) => {
-        const watched =
-          item.type === "bongo"
-            ? isMovieWatched(item.id)
-            : getSimuliziProgress(item).complete;
-        html += `
-          <article class="poster-card" data-open-title="${esc(item.id)}" aria-label="${esc(item.title)}">
-            <div class="poster-frame">
-              <img src="${item.poster}" alt="${esc(item.title)}" loading="lazy" />
-              <span class="rating-badge">${formatRating(item.rating)}</span>
-              ${watched ? `<span class="watched-dot" title="${esc(t("watchedBtn"))}">${ICONS.check}</span>` : ""}
-            </div>
-          </article>
-        `;
-      });
-      html += `</div>`;
-    }
-
-    if (upNextShows.length === 0 && posterOnlyItems.length === 0) {
+    if (queue.length === 0) {
       html += `
         <div class="empty-state">
           <div class="empty-state-title">${esc(t("noTrackedTitle"))}</div>
@@ -703,7 +677,112 @@
           </button>
         </div>
       `;
+      return html;
     }
+
+    let activeIdx = queue.findIndex((x) => x.id === selectedWatchNextId);
+    if (activeIdx < 0) {
+      activeIdx = 0;
+      selectedWatchNextId = queue[0].id;
+    }
+    const activeItem = queue[activeIdx];
+    const isSimulizi = activeItem.type === "simulizi";
+    const prog = isSimulizi ? getSimuliziProgress(activeItem) : null;
+    const nextEp = prog ? prog.nextEp : null;
+    const allEps = isSimulizi ? getAllEpisodes(activeItem) : [];
+    const fallbackEp = !nextEp && allEps.length > 0 ? allEps[allEps.length - 1] : null;
+    const displayEp = nextEp || fallbackEp;
+
+    const playUrl = isSimulizi
+      ? (displayEp ? displayEp.playUrl : "#")
+      : (activeItem.playUrl || "#");
+    const ytId = getYouTubeVideoId(playUrl);
+    const thumbSrc = ytId
+      ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
+      : activeItem.poster;
+
+    const codeLabel = isSimulizi
+      ? (displayEp ? `S${pad2(displayEp.season)} E${pad2(displayEp.number)}` : t("simuliziTag"))
+      : (activeItem.runtime ? `${t("movieTag")} · ${activeItem.runtime}` : t("movieTag"));
+
+    const canMarkSeen = isSimulizi ? Boolean(nextEp) : !isMovieWatched(activeItem.id);
+    const hasMultiple = queue.length > 1;
+
+    html += `
+      <section class="watch-next-stage" aria-label="${esc(t("watchNext"))}">
+        <div class="watch-next-heading">${esc(t("watchNext"))}</div>
+
+        <div class="watch-next-carousel">
+          <button class="wn-arrow-btn" type="button" data-wn-nav="prev" aria-label="Previous" ${!hasMultiple ? "disabled" : ""}>
+            ${ICONS.chevronLeft}
+          </button>
+
+          <div class="wn-hero-card" id="wn-hero-card" data-open-title="${esc(activeItem.id)}">
+            <img class="wn-hero-img" src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(activeItem.poster)}"` : ""} alt="${esc(activeItem.title)}" />
+            <div class="wn-hero-scrim"></div>
+
+            ${canMarkSeen ? `
+              <button class="wn-mark-seen-pill" type="button" data-wn-mark-seen="${esc(activeItem.id)}"${nextEp ? ` data-ep-id="${esc(nextEp.id)}"` : ""} data-stop-prop="1">
+                ${ICONS.check}
+                <span>${esc(t("markSeen"))}</span>
+              </button>
+            ` : `
+              <span class="wn-mark-seen-pill is-seen">
+                ${ICONS.check}
+                <span>${esc(t("watchedLabel"))}</span>
+              </span>
+            `}
+
+            <a class="wn-play-circle" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" data-play-title="${esc(activeItem.id)}"${displayEp ? ` data-play-season="${displayEp.season}" data-play-ep="${displayEp.number}"` : ""} aria-label="${esc(t("play"))} ${esc(activeItem.title)}">
+              ${ICONS.play}
+            </a>
+
+            <div class="wn-hero-bottom">
+              <span class="wn-ep-code">${esc(codeLabel)}</span>
+              <button class="wn-more-btn" type="button" data-open-title="${esc(activeItem.id)}" data-stop-prop="1" aria-label="Details">
+                ${ICONS.moreDots}
+              </button>
+            </div>
+          </div>
+
+          <button class="wn-arrow-btn" type="button" data-wn-nav="next" aria-label="Next" ${!hasMultiple ? "disabled" : ""}>
+            ${ICONS.chevronRight}
+          </button>
+        </div>
+
+        <button class="wn-hero-title" type="button" data-open-title="${esc(activeItem.id)}">
+          ${esc(activeItem.title)}
+        </button>
+      </section>
+
+      <div class="wn-rail" id="wn-rail" role="listbox" aria-label="${esc(t("watchNext"))}">
+        ${queue
+          .map((item) => {
+            const isSelected = item.id === activeItem.id;
+            let countText = "";
+            let badgeText = "";
+            if (item.type === "simulizi") {
+              const p = getSimuliziProgress(item);
+              const remaining = Math.max(0, p.total - p.watchedCount);
+              countText = remaining > 0 ? t("unwatchedCount", { count: remaining }) : t("watchedLabel");
+              badgeText = t("simuliziTag");
+            } else {
+              countText = isMovieWatched(item.id) ? t("watchedLabel") : t("unwatched");
+              badgeText = t("movieTag");
+            }
+            return `
+              <button class="wn-rail-item ${isSelected ? "active" : ""}" type="button" data-wn-select="${esc(item.id)}" role="option" aria-selected="${isSelected}">
+                <span class="wn-rail-count">${esc(countText)}</span>
+                <div class="wn-rail-poster">
+                  <img src="${esc(item.poster)}" alt="${esc(item.title)}" loading="lazy" />
+                  <span class="wn-type-badge">${esc(badgeText)}</span>
+                </div>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    `;
 
     return html;
   }
@@ -1331,6 +1410,78 @@
     document.querySelectorAll("[data-stop-prop]").forEach((el) => {
       el.addEventListener("click", (e) => e.stopPropagation());
     });
+
+    // Watch Next carousel prev/next navigation
+    document.querySelectorAll("[data-wn-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.getAttribute("data-wn-nav");
+        const queue = getHomeQueueItems();
+        if (queue.length < 2) return;
+        const curIdx = Math.max(0, queue.findIndex((x) => x.id === selectedWatchNextId));
+        const nextIdx = dir === "prev"
+          ? (curIdx - 1 + queue.length) % queue.length
+          : (curIdx + 1) % queue.length;
+        selectedWatchNextId = queue[nextIdx].id;
+        renderMain();
+        const activeRailEl = document.querySelector(`.wn-rail-item.active`);
+        if (activeRailEl) {
+          activeRailEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+        }
+      });
+    });
+
+    // Watch Next poster rail selection
+    document.querySelectorAll("[data-wn-select]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-wn-select");
+        if (id === selectedWatchNextId) {
+          openTitleModal(id);
+          return;
+        }
+        selectedWatchNextId = id;
+        renderMain();
+      });
+    });
+
+    // Watch Next Mark Seen pill
+    document.querySelectorAll("[data-wn-mark-seen]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const itemId = btn.getAttribute("data-wn-mark-seen");
+        const epId = btn.getAttribute("data-ep-id");
+        const item = getItem(itemId);
+        if (!item) return;
+        if (item.type === "simulizi" && epId) {
+          const ep = getAllEpisodes(item).find((x) => x.id === epId);
+          if (ep) markEpisodeWatched(itemId, ep, true);
+        } else if (item.type === "bongo") {
+          toggleMovieWatched(itemId);
+        }
+      });
+    });
+
+    // Watch Next swipe gesture on hero card
+    const heroCard = document.getElementById("wn-hero-card");
+    if (heroCard) {
+      let touchStartX = 0;
+      heroCard.addEventListener("touchstart", (e) => {
+        if (e.touches && e.touches.length === 1) touchStartX = e.touches[0].clientX;
+      }, { passive: true });
+      heroCard.addEventListener("touchend", (e) => {
+        if (!touchStartX || !e.changedTouches || e.changedTouches.length === 0) return;
+        const dx = e.changedTouches[0].clientX - touchStartX;
+        touchStartX = 0;
+        if (Math.abs(dx) < 42) return;
+        const queue = getHomeQueueItems();
+        if (queue.length < 2) return;
+        const curIdx = Math.max(0, queue.findIndex((x) => x.id === selectedWatchNextId));
+        const nextIdx = dx > 0
+          ? (curIdx - 1 + queue.length) % queue.length
+          : (curIdx + 1) % queue.length;
+        selectedWatchNextId = queue[nextIdx].id;
+        renderMain();
+      }, { passive: true });
+    }
 
     // Quick-check on Home Up Next cards
     document.querySelectorAll("[data-quick-check]").forEach((btn) => {
