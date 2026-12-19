@@ -329,6 +329,50 @@ option {
   cursor: default;
 }
 
+.wn-caught-up {
+  width: 100%;
+  padding: 28px 20px;
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.wn-caught-up-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background-color: var(--tab-active-bg);
+  border: 1px solid var(--tab-active-border);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
+}
+
+.wn-caught-up-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.wn-caught-up-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wn-caught-up-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 260px;
+  line-height: 1.45;
+}
+
 .wn-hero-card {
   position: relative;
   flex: 1;
@@ -1210,6 +1254,10 @@ button.settings-row:hover {
   animation: sheetUp 160ms ease-out;
 }
 
+.sheet-panel > * {
+  flex-shrink: 0;
+}
+
 @keyframes sheetUp {
   from {
     transform: translateY(24px);
@@ -1482,10 +1530,17 @@ button.settings-row:hover {
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   transition: background-color var(--ease-snap), border-color var(--ease-snap), color var(--ease-snap);
+}
+
+.season-check-btn svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
 }
 
 .season-check-btn:hover {

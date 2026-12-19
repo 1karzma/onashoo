@@ -75,6 +75,8 @@
       justEp: "Just {code}",
       noTrackedTitle: "Nothing tracked yet",
       noTrackedSub: "Explore Discover to start tracking Bongo Movies and Simulizi.",
+      caughtUpTitle: "Caught Up",
+      caughtUpSub: "You've watched every episode in your tracked list.",
       browseDiscover: "Browse Discover",
       noResultsTitle: "No matches found",
       noResultsSub: "Try another title, genre, or category.",
@@ -149,6 +151,8 @@
       justEp: "{code} pekee",
       noTrackedTitle: "Hakuna unachofuatilia",
       noTrackedSub: "Nenda Gundua kuanza kufuatilia Bongo Movies na Simulizi.",
+      caughtUpTitle: "Umekamilisha",
+      caughtUpSub: "Umetazama vipindi vyote kwenye orodha yako.",
       browseDiscover: "Fungua Gundua",
       noResultsTitle: "Hakuna matokeo",
       noResultsSub: "Jaribu jina jingine au kategoria nyingine.",
@@ -628,7 +632,15 @@
     return String(Number(n) || 0).padStart(2, "0");
   }
 
-  function getHomeQueueItems() {
+  function isItemUnwatched(item) {
+    if (!item) return false;
+    if (item.type === "simulizi") {
+      return Boolean(getSimuliziProgress(item).nextEp);
+    }
+    return !isMovieWatched(item.id);
+  }
+
+  function getHomeQueueBuckets() {
     const filter = state.homeFilter;
     const trackedItems = state.trackedIds
       .map((id) => getItem(id))
@@ -639,25 +651,22 @@
         return true;
       });
 
-    // Prioritize unwatched items first, then completed tracked items
     const unwatched = [];
     const completed = [];
     trackedItems.forEach((item) => {
-      if (item.type === "simulizi") {
-        const prog = getSimuliziProgress(item);
-        if (prog.nextEp) unwatched.push(item);
-        else completed.push(item);
-      } else {
-        if (!isMovieWatched(item.id)) unwatched.push(item);
-        else completed.push(item);
-      }
+      if (isItemUnwatched(item)) unwatched.push(item);
+      else completed.push(item);
     });
-    return [...unwatched, ...completed];
+    return { unwatched, completed, all: [...unwatched, ...completed] };
+  }
+
+  function getHomeQueueItems() {
+    return getHomeQueueBuckets().unwatched;
   }
 
   function renderHome() {
     const filter = state.homeFilter;
-    const queue = getHomeQueueItems();
+    const { unwatched, all } = getHomeQueueBuckets();
 
     let html = `
       <div class="segmented-bar" role="tablist" aria-label="Home Filter">
@@ -667,7 +676,7 @@
       </div>
     `;
 
-    if (queue.length === 0) {
+    if (all.length === 0) {
       html += `
         <div class="empty-state">
           <div class="empty-state-title">${esc(t("noTrackedTitle"))}</div>
@@ -680,85 +689,94 @@
       return html;
     }
 
-    let activeIdx = queue.findIndex((x) => x.id === selectedWatchNextId);
-    if (activeIdx < 0) {
-      activeIdx = 0;
-      selectedWatchNextId = queue[0].id;
-    }
-    const activeItem = queue[activeIdx];
-    const isSimulizi = activeItem.type === "simulizi";
-    const prog = isSimulizi ? getSimuliziProgress(activeItem) : null;
-    const nextEp = prog ? prog.nextEp : null;
-    const allEps = isSimulizi ? getAllEpisodes(activeItem) : [];
-    const fallbackEp = !nextEp && allEps.length > 0 ? allEps[allEps.length - 1] : null;
-    const displayEp = nextEp || fallbackEp;
+    let activeItem = null;
+    if (unwatched.length === 0) {
+      selectedWatchNextId = null;
+      html += `
+        <section class="watch-next-stage" aria-label="${esc(t("caughtUpTitle"))}">
+          <div class="wn-caught-up">
+            <div class="wn-caught-up-icon" aria-hidden="true">${ICONS.check}</div>
+            <div class="wn-caught-up-title">${esc(t("caughtUpTitle"))}</div>
+            <div class="wn-caught-up-sub">${esc(t("caughtUpSub"))}</div>
+            <button class="btn-primary-pill" style="max-width: 190px; margin-top: 6px;" type="button" data-jump-discover="1">
+              ${esc(t("browseDiscover"))}
+            </button>
+          </div>
+        </section>
+      `;
+    } else {
+      let activeIdx = unwatched.findIndex((x) => x.id === selectedWatchNextId);
+      if (activeIdx < 0) {
+        activeIdx = 0;
+        selectedWatchNextId = unwatched[0].id;
+      }
+      activeItem = unwatched[activeIdx];
+      const isSimulizi = activeItem.type === "simulizi";
+      const prog = isSimulizi ? getSimuliziProgress(activeItem) : null;
+      const nextEp = prog ? prog.nextEp : null;
 
-    const playUrl = isSimulizi
-      ? (displayEp ? displayEp.playUrl : "#")
-      : (activeItem.playUrl || "#");
-    const ytId = getYouTubeVideoId(playUrl);
-    const thumbSrc = ytId
-      ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
-      : activeItem.poster;
+      const playUrl = isSimulizi
+        ? (nextEp ? nextEp.playUrl : "#")
+        : (activeItem.playUrl || "#");
+      const ytId = getYouTubeVideoId(playUrl);
+      const thumbSrc = ytId
+        ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
+        : activeItem.poster;
 
-    const codeLabel = isSimulizi
-      ? (displayEp ? `S${pad2(displayEp.season)} E${pad2(displayEp.number)}` : t("simuliziTag"))
-      : (activeItem.runtime ? `${t("movieTag")} · ${activeItem.runtime}` : t("movieTag"));
+      const codeLabel = isSimulizi
+        ? (nextEp ? `S${pad2(nextEp.season)} E${pad2(nextEp.number)}` : t("simuliziTag"))
+        : (activeItem.runtime ? `${t("movieTag")} · ${activeItem.runtime}` : t("movieTag"));
 
-    const canMarkSeen = isSimulizi ? Boolean(nextEp) : !isMovieWatched(activeItem.id);
-    const hasMultiple = queue.length > 1;
+      const hasMultiple = unwatched.length > 1;
 
-    html += `
-      <section class="watch-next-stage" aria-label="${esc(t("watchNext"))}">
-        <div class="watch-next-heading">${esc(t("watchNext"))}</div>
+      html += `
+        <section class="watch-next-stage" aria-label="${esc(t("watchNext"))}">
+          <div class="watch-next-heading">${esc(t("watchNext"))}</div>
 
-        <div class="watch-next-carousel">
-          <button class="wn-arrow-btn" type="button" data-wn-nav="prev" aria-label="Previous" ${!hasMultiple ? "disabled" : ""}>
-            ${ICONS.chevronLeft}
-          </button>
+          <div class="watch-next-carousel">
+            <button class="wn-arrow-btn" type="button" data-wn-nav="prev" aria-label="Previous" ${!hasMultiple ? "disabled" : ""}>
+              ${ICONS.chevronLeft}
+            </button>
 
-          <div class="wn-hero-card" id="wn-hero-card" data-open-title="${esc(activeItem.id)}">
-            <img class="wn-hero-img" src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(activeItem.poster)}"` : ""} alt="${esc(activeItem.title)}" />
-            <div class="wn-hero-scrim"></div>
+            <div class="wn-hero-card" id="wn-hero-card" data-open-title="${esc(activeItem.id)}">
+              <img class="wn-hero-img" src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(activeItem.poster)}"` : ""} alt="${esc(activeItem.title)}" />
+              <div class="wn-hero-scrim"></div>
 
-            ${canMarkSeen ? `
               <button class="wn-mark-seen-pill" type="button" data-wn-mark-seen="${esc(activeItem.id)}"${nextEp ? ` data-ep-id="${esc(nextEp.id)}"` : ""} data-stop-prop="1">
                 ${ICONS.check}
                 <span>${esc(t("markSeen"))}</span>
               </button>
-            ` : `
-              <span class="wn-mark-seen-pill is-seen">
-                ${ICONS.check}
-                <span>${esc(t("watchedLabel"))}</span>
-              </span>
-            `}
 
-            <a class="wn-play-circle" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" data-play-title="${esc(activeItem.id)}"${displayEp ? ` data-play-season="${displayEp.season}" data-play-ep="${displayEp.number}"` : ""} aria-label="${esc(t("play"))} ${esc(activeItem.title)}">
-              ${ICONS.play}
-            </a>
+              <a class="wn-play-circle" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" data-play-title="${esc(activeItem.id)}"${nextEp ? ` data-play-season="${nextEp.season}" data-play-ep="${nextEp.number}"` : ""} aria-label="${esc(t("play"))} ${esc(activeItem.title)}">
+                ${ICONS.play}
+              </a>
 
-            <div class="wn-hero-bottom">
-              <span class="wn-ep-code">${esc(codeLabel)}</span>
-              <button class="wn-more-btn" type="button" data-open-title="${esc(activeItem.id)}" data-stop-prop="1" aria-label="Details">
-                ${ICONS.moreDots}
-              </button>
+              <div class="wn-hero-bottom">
+                <span class="wn-ep-code">${esc(codeLabel)}</span>
+                <button class="wn-more-btn" type="button" data-open-title="${esc(activeItem.id)}" data-stop-prop="1" aria-label="Details">
+                  ${ICONS.moreDots}
+                </button>
+              </div>
             </div>
+
+            <button class="wn-arrow-btn" type="button" data-wn-nav="next" aria-label="Next" ${!hasMultiple ? "disabled" : ""}>
+              ${ICONS.chevronRight}
+            </button>
           </div>
 
-          <button class="wn-arrow-btn" type="button" data-wn-nav="next" aria-label="Next" ${!hasMultiple ? "disabled" : ""}>
-            ${ICONS.chevronRight}
+          <button class="wn-hero-title" type="button" data-open-title="${esc(activeItem.id)}">
+            ${esc(activeItem.title)}
           </button>
-        </div>
+        </section>
+      `;
+    }
 
-        <button class="wn-hero-title" type="button" data-open-title="${esc(activeItem.id)}">
-          ${esc(activeItem.title)}
-        </button>
-      </section>
-
+    html += `
       <div class="wn-rail" id="wn-rail" role="listbox" aria-label="${esc(t("watchNext"))}">
-        ${queue
+        ${all
           .map((item) => {
-            const isSelected = item.id === activeItem.id;
+            const unwatchedItem = isItemUnwatched(item);
+            const isSelected = Boolean(activeItem && item.id === activeItem.id);
             let countText = "";
             let badgeText = "";
             if (item.type === "simulizi") {
@@ -770,8 +788,11 @@
               countText = isMovieWatched(item.id) ? t("watchedLabel") : t("unwatched");
               badgeText = t("movieTag");
             }
+            const clickAttr = unwatchedItem
+              ? `data-wn-select="${esc(item.id)}"`
+              : `data-open-title="${esc(item.id)}"`;
             return `
-              <button class="wn-rail-item ${isSelected ? "active" : ""}" type="button" data-wn-select="${esc(item.id)}" role="option" aria-selected="${isSelected}">
+              <button class="wn-rail-item ${isSelected ? "active" : ""}" type="button" ${clickAttr} role="option" aria-selected="${isSelected}">
                 <span class="wn-rail-count">${esc(countText)}</span>
                 <div class="wn-rail-poster">
                   <img src="${esc(item.poster)}" alt="${esc(item.title)}" loading="lazy" />
