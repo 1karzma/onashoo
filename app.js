@@ -69,7 +69,8 @@
       toastTracked: "Added to Home",
       toastUntracked: "Removed from Home",
       toastCaughtUp: "Marked {range} as watched",
-      toastEpWatched: "Marked {code} as watched"
+      toastEpWatched: "Marked {code} as watched",
+      newBadge: "New"
     },
     sw: {
       navHome: "Nyumbani",
@@ -129,7 +130,8 @@
       toastTracked: "Imeongezwa Nyumbani",
       toastUntracked: "Imeondolewa Nyumbani",
       toastCaughtUp: "Zimewekwa {range} kuwa zimetazamwa",
-      toastEpWatched: "{code} imewekwa kuwa imetazamwa"
+      toastEpWatched: "{code} imewekwa kuwa imetazamwa",
+      newBadge: "Mpya"
     }
   };
 
@@ -225,6 +227,11 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function formatRating(rating) {
+    const clean = rating !== null && rating !== undefined ? String(rating).trim() : "";
+    return clean ? `★ ${esc(clean)}` : esc(t("newBadge"));
   }
 
   function getItem(id) {
@@ -503,7 +510,7 @@
           <article class="poster-card" data-open-title="${esc(item.id)}" aria-label="${esc(item.title)}">
             <div class="poster-frame">
               <img src="${item.poster}" alt="${esc(item.title)}" loading="lazy" />
-              <span class="rating-badge">★ ${esc(item.rating)}</span>
+              <span class="rating-badge">${formatRating(item.rating)}</span>
               ${watched ? `<span class="watched-dot" title="${esc(t("watchedBtn"))}">${ICONS.check}</span>` : ""}
             </div>
           </article>
@@ -567,7 +574,7 @@
           <article class="poster-card" data-open-title="${esc(item.id)}">
             <div class="poster-frame">
               <img src="${item.poster}" alt="${esc(item.title)}" loading="lazy" />
-              <span class="rating-badge">★ ${esc(item.rating)}</span>
+              <span class="rating-badge">${formatRating(item.rating)}</span>
             </div>
             <div class="poster-title">${esc(item.title)}</div>
             <div class="poster-genre">${esc(item.genre)}</div>
@@ -779,7 +786,7 @@
           <h2 class="detail-title">${esc(item.title)}</h2>
           <div class="detail-meta">${esc(metaLine)}</div>
           <div class="detail-pills">
-            <span class="meta-pill rating">★ ${esc(item.rating)}</span>
+            <span class="meta-pill rating">${formatRating(item.rating)}</span>
             <span class="meta-pill">${esc(isSimulizi ? t("simuliziBadge") : t("bongoMovieBadge"))}</span>
           </div>
         </div>

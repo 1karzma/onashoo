@@ -591,7 +591,10 @@
         type,
         genre: String(row.genre || "").trim(),
         year: Number(row.year) || new Date().getFullYear(),
-        rating: String(row.rating || "8.0").trim(),
+        rating:
+          row.rating !== "" && row.rating !== null && row.rating !== undefined
+            ? String(row.rating).trim()
+            : "",
         trending: row.trending === true || trendingVal === "TRUE",
         creator: String(row.creator || "").trim(),
         audio: String(row.audio || "Swahili").trim(),
