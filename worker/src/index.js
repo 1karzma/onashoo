@@ -1073,108 +1073,6 @@ async function fetchVideoDetailsBatch(videoIds, apiKey) {
    2:3 Poster Regeneration (Gemini Image API) + GitHub / jsDelivr Upload
    ========================================================================== */
 
-function arrayBufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-async function fetchYoutubeThumbnailBytes(videoId, fallbackUrl) {
-  const candidates = [];
-  if (videoId) {
-    candidates.push(`https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`);
-    candidates.push(`https://i.ytimg.com/vi/${videoId}/sddefault.jpg`);
-    candidates.push(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`);
-  }
-  if (fallbackUrl && !candidates.includes(fallbackUrl)) {
-    candidates.push(fallbackUrl);
-  }
-  for (const url of candidates) {
-    const res = await fetch(url);
-    if (res.ok) {
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength > 2000) {
-        const mimeType = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
-        return { base64: arrayBufferToBase64(buf), mimeType };
-      }
-    }
-  }
-  throw new Error("Could not download YouTube thumbnail");
-}
-
-async function regeneratePoster2x3(videoId, fallbackUrl, titleName, env) {
-  const geminiKey = (env.GEMINI_API_KEY || "").trim();
-  if (!geminiKey) {
-    throw new Error("GEMINI_API_KEY secret is not configured on the Worker");
-  }
-
-  const srcImg = await fetchYoutubeThumbnailBytes(videoId, fallbackUrl);
-  const prompt =
-    `Recompose this exact YouTube thumbnail into a clean 2:3 vertical portrait movie/series poster for "${titleName}". ` +
-    `Keep the EXACT same characters, faces, outfits, lighting, color grading, and title text from the original image. ` +
-    `Do NOT invent new characters or alter the faces or visual style. ` +
-    `Adjust the framing and naturally extend the background vertically (top and bottom) so all characters and title text sit comfortably inside the 2:3 portrait frame without being cropped or cut off at the edges. ` +
-    `Remove any YouTube UI badges, timestamps, or episode numbers if present while keeping the main title clean and legible.`;
-
-  const models = ["gemini-3.1-flash-image", "gemini-2.5-flash-image"];
-  let lastErr = "Gemini did not return an image";
-
-  for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": geminiKey
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: prompt },
-              {
-                inlineData: {
-                  mimeType: srcImg.mimeType,
-                  data: srcImg.base64
-                }
-              }
-            ]
-          }
-        ],
-        generationConfig: {
-          responseModalities: ["IMAGE"],
-          imageConfig: {
-            aspectRatio: "2:3"
-          }
-        }
-      })
-    });
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      lastErr = data?.error?.message || `Gemini API error (${res.status})`;
-      continue;
-    }
-
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const imgPart = parts.find((p) => p.inlineData && p.inlineData.data);
-    if (imgPart) {
-      return {
-        base64: imgPart.inlineData.data,
-        mimeType: imgPart.inlineData.mimeType || "image/png"
-      };
-    }
-    lastErr = "Gemini response contained no image data";
-  }
-
-  throw new Error(lastErr);
-}
-
 async function uploadPosterToGithub(slugId, base64Data, mimeType, env) {
   const token = (env.GITHUB_TOKEN || "").trim();
   if (!token) {
@@ -1222,6 +1120,56 @@ async function uploadPosterToGithub(slugId, base64Data, mimeType, env) {
   return `https://cdn.jsdelivr.net/gh/${repo}@${ref}/${filePath}`;
 }
 
+async function handleAdminUploadPoster(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+
+  let b;
+  try {
+    b = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400, request, env);
+  }
+
+  const rawId = String(b.title_id || "").trim();
+  const slugId = slugifyTitle(rawId);
+  if (!slugId) {
+    return json({ ok: false, error: "title_id is required" }, 400, request, env);
+  }
+
+  let mimeType = String(b.mime_type || "image/jpeg").trim().toLowerCase();
+  let base64 = String(b.base64 || "").trim();
+
+  if (!base64 && typeof b.data_url === "string") {
+    const m = b.data_url.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+    if (m) {
+      mimeType = m[1].toLowerCase();
+      base64 = m[2].trim();
+    }
+  }
+
+  if (!base64) {
+    return json({ ok: false, error: "Image data is required" }, 400, request, env);
+  }
+  if (!/^image\/(jpeg|jpg|png|webp)$/i.test(mimeType)) {
+    return json({ ok: false, error: "Unsupported image format (use JPG, PNG, or WebP)" }, 400, request, env);
+  }
+  if (base64.length > 10 * 1024 * 1024) {
+    return json({ ok: false, error: "Image is too large (max ~7 MB)" }, 413, request, env);
+  }
+
+  const cdnUrl = await uploadPosterToGithub(slugId, base64, mimeType, env);
+
+  if (b.update_db !== false) {
+    await env.DB.prepare(
+      `UPDATE titles SET poster_url = ?, updated_at = datetime('now') WHERE id = ?`
+    )
+      .bind(cdnUrl, rawId)
+      .run();
+  }
+
+  return json({ ok: true, title_id: rawId, poster_url: cdnUrl }, 200, request, env);
+}
+
 async function handleAdminImportYoutube(request, env) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
   const apiKey = (env.YOUTUBE_API_KEY || "").trim();
@@ -1242,7 +1190,6 @@ async function handleAdminImportYoutube(request, env) {
   }
 
   const mode = b.mode === "preview" ? "preview" : "publish";
-  const regeneratePoster = b.regenerate_poster !== false;
   const channelUrl = String(b.channel_url || "").trim();
   const creatorInput = String(b.creator || "").trim();
   const titleInput = String(b.title || "").trim();
@@ -1430,29 +1377,7 @@ async function handleAdminImportYoutube(request, env) {
     );
   }
 
-  // Publish directly to Cloudflare D1
-  let posterGenerated = false;
-  let posterWarning = "";
-
-  if (regeneratePoster && posterSourceVideoId) {
-    try {
-      const gen = await regeneratePoster2x3(posterSourceVideoId, titleRecord.poster_url, titleRecord.title, env);
-      const cdnUrl = await uploadPosterToGithub(titleRecord.id, gen.base64, gen.mimeType, env);
-      titleRecord.poster_url = cdnUrl;
-      posterGenerated = true;
-    } catch (err) {
-      posterWarning = err && err.message ? err.message : "Poster regeneration failed";
-    }
-  } else if (!regeneratePoster) {
-    // Keep existing poster in D1 on updates if skipping regeneration
-    const existingTitle = await env.DB.prepare("SELECT poster_url FROM titles WHERE id = ?")
-      .bind(titleRecord.id)
-      .first();
-    if (existingTitle && existingTitle.poster_url) {
-      titleRecord.poster_url = existingTitle.poster_url;
-    }
-  }
-
+  // Publish directly to Cloudflare D1 (keep existing poster_url if already customized)
   const statements = [
     env.DB.prepare(
       `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
@@ -1466,7 +1391,7 @@ async function handleAdminImportYoutube(request, env) {
          audio = excluded.audio,
          runtime = excluded.runtime,
          play_url = excluded.play_url,
-         poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE titles.poster_url END,
+         poster_url = CASE WHEN titles.poster_url != '' THEN titles.poster_url ELSE excluded.poster_url END,
          synopsis = CASE WHEN excluded.synopsis != '' THEN excluded.synopsis ELSE titles.synopsis END,
          status = 'published',
          updated_at = datetime('now')`
@@ -1515,9 +1440,7 @@ async function handleAdminImportYoutube(request, env) {
       ok: true,
       mode: "publish",
       title: titleRecord,
-      episodesImported: episodes.length,
-      posterGenerated,
-      posterWarning: posterWarning || undefined
+      episodesImported: episodes.length
     },
     200,
     request,
@@ -1588,6 +1511,9 @@ export default {
       }
       if (request.method === "POST" && path === "/api/admin/import-youtube") {
         return await handleAdminImportYoutube(request, env);
+      }
+      if (request.method === "POST" && path === "/api/admin/upload-poster") {
+        return await handleAdminUploadPoster(request, env);
       }
       if (request.method === "DELETE" && path.startsWith("/api/admin/episodes/")) {
         if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);

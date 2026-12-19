@@ -692,8 +692,14 @@
             <input id="f-play-url" class="input" type="url" placeholder="Paste full video link" />
           </div>
           <div class="field form-full">
-            <label for="f-poster-url">Poster Image URL (optional — auto-generated if blank)</label>
-            <input id="f-poster-url" class="input" type="url" placeholder="Paste direct image link" />
+            <label for="f-poster-url">Poster Image URL (2:3 recommended)</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input id="f-poster-url" class="input" type="url" placeholder="Paste direct image link or upload below" style="flex:1;" />
+              <label class="btn btn-ghost btn-sm" style="cursor:pointer; white-space:nowrap; margin:0;">
+                Upload 2:3
+                <input id="f-poster-file" type="file" accept="image/*" style="display:none;" />
+              </label>
+            </div>
           </div>
           <div class="field form-full">
             <label for="f-synopsis">Synopsis</label>
@@ -806,12 +812,6 @@
             <label for="yt-season">Default Season #</label>
             <input id="yt-season" class="input" type="number" min="1" value="1" />
           </div>
-          <div class="field form-full">
-            <label class="checkbox-row" style="cursor:pointer;">
-              <input id="yt-regen-poster" type="checkbox" checked />
-              <span>Regenerate 2:3 title poster from Episode 1 via Gemini &amp; upload to GitHub CDN</span>
-            </label>
-          </div>
         </div>
 
         <div id="yt-error" class="error-msg hidden"></div>
@@ -830,6 +830,54 @@
           <button type="submit" class="btn btn-primary" id="yt-publish-btn">Import &amp; Publish Now</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 2:3 POSTER WORKFLOW MODAL -->
+  <div id="poster-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width: 560px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="poster-modal-heading">2:3 Title Poster</h3>
+          <div class="card-sub" id="poster-modal-sub">Generate in Gemini Web App, then upload to GitHub CDN</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="close-poster-modal">✕</button>
+      </div>
+
+      <div style="display:flex; gap:16px; align-items:flex-start; flex-wrap:wrap; margin-bottom:16px;">
+        <div style="width:110px; aspect-ratio:2/3; border-radius:10px; overflow:hidden; border:1px solid var(--border); background:var(--bg); flex-shrink:0;">
+          <img id="poster-preview-img" src="" alt="Current poster" style="width:100%; height:100%; object-fit:cover; display:block;" />
+        </div>
+        <div style="flex:1; min-width:220px; display:flex; flex-direction:column; gap:10px;">
+          <div style="font-size:0.82rem; color:var(--muted);">
+            <strong>Step 1:</strong> Grab the Ep 1 thumbnail &amp; prompt, then paste both into Gemini Web App.
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <a id="poster-thumb-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">Open Ep 1 Thumb ↗</a>
+            <button type="button" class="btn btn-ghost btn-sm" id="poster-copy-prompt-btn">Copy 2:3 Prompt</button>
+            <a href="https://gemini.google.com/app" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">Open Gemini ↗</a>
+          </div>
+          <textarea id="poster-prompt-box" class="textarea" readonly style="min-height:84px; font-size:0.78rem; line-height:1.4; color:var(--muted);"></textarea>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid var(--border); padding-top:14px; display:flex; flex-direction:column; gap:10px;">
+        <div style="font-size:0.82rem; color:var(--muted);">
+          <strong>Step 2:</strong> Upload the generated 2:3 poster image. It will be pushed to GitHub &amp; published via jsDelivr CDN automatically.
+        </div>
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <label class="btn btn-primary" id="poster-upload-label" style="cursor:pointer; margin:0;">
+            Upload 2:3 Poster
+            <input id="poster-file-input" type="file" accept="image/*" style="display:none;" />
+          </label>
+          <span id="poster-upload-status" style="font-size:0.82rem; color:var(--muted);"></span>
+        </div>
+        <div id="poster-error" class="error-msg hidden"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="done-poster-modal">Done</button>
+      </div>
     </div>
   </div>
 
@@ -1170,6 +1218,7 @@
                 <td><span class="pill pill-${esc(t.status)}">${esc(t.status)}</span></td>
                 <td class="num">
                   ${t.type === "simulizi" ? `<button class="btn btn-ghost btn-sm" data-eps="${esc(t.id)}">Episodes</button>` : ""}
+                  <button class="btn btn-ghost btn-sm" data-poster="${esc(t.id)}">Poster</button>
                   <button class="btn btn-ghost btn-sm" data-edit="${esc(t.id)}">Edit</button>
                   <button class="btn btn-danger btn-sm" data-del="${esc(t.id)}">Delete</button>
                 </td>
@@ -1356,8 +1405,7 @@
           format: $("yt-format").value,
           genre: $("yt-genre").value.trim(),
           audio: $("yt-audio").value,
-          season: Number($("yt-season").value) || 1,
-          regenerate_poster: $("yt-regen-poster").checked
+          season: Number($("yt-season").value) || 1
         };
         const checkedBoxes = Array.from(document.querySelectorAll("#yt-preview-list input[type=checkbox]:checked"));
         if (!$("yt-preview-box").classList.contains("hidden") && checkedBoxes.length > 0) {
@@ -1371,12 +1419,7 @@
         $("yt-preview-btn").disabled = true;
         $("yt-publish-btn").disabled = true;
         const origPublishText = $("yt-publish-btn").textContent;
-        $("yt-publish-btn").textContent =
-          mode === "preview"
-            ? "Fetching..."
-            : $("yt-regen-poster").checked
-              ? "Generating 2:3 Poster & Publishing..."
-              : "Publishing...";
+        $("yt-publish-btn").textContent = mode === "preview" ? "Fetching..." : "Publishing...";
 
         try {
           const res = await apiFetch("/api/admin/import-youtube", {
@@ -1421,12 +1464,11 @@
             $("yt-modal").classList.add("hidden");
             await loadAll();
             const epNote = res.title.type === "simulizi" ? ` (${res.episodesImported} episodes)` : "";
-            const posterNote = res.posterGenerated
-              ? " + 2:3 poster"
-              : res.posterWarning
-                ? ` (poster fallback: ${res.posterWarning})`
-                : "";
-            showToast(`Published "${res.title.title}"${epNote}${posterNote}`);
+            showToast(`Published "${res.title.title}"${epNote}`);
+            const importedItem = titlesData.find((t) => t.id === res.title.id);
+            if (importedItem && (!importedItem.poster_url || importedItem.poster_url.includes("ytimg.com"))) {
+              openPosterModal(importedItem);
+            }
           }
         } catch (err) {
           $("yt-error").textContent = err.message || "YouTube import failed";
@@ -1497,7 +1539,153 @@
         }
       });
 
+      /* ── 2:3 Poster Workflow (Gemini Web App + GitHub CDN Upload) ── */
+      let activePosterTitle = null;
+
+      function extractYtId(url) {
+        if (!url) return "";
+        const m = String(url).match(/(?:v=|\/vi\/|youtu\.be\/|\/shorts\/|\/embed\/)([A-Za-z0-9_-]{11})/);
+        return m ? m[1] : "";
+      }
+
+      function buildPosterPrompt(titleName) {
+        return (
+          `Recompose this exact YouTube thumbnail into a clean 2:3 vertical portrait movie/series poster for "${titleName}". ` +
+          `Keep the EXACT same characters, faces, outfits, lighting, color grading, and title text from the original image. ` +
+          `Do NOT invent new characters or alter the faces or visual style. ` +
+          `Adjust the framing and naturally extend the background vertically (top and bottom) so all characters and title text sit comfortably inside the 2:3 portrait frame without being cropped or cut off at the edges. ` +
+          `Remove any YouTube UI badges, timestamps, or episode numbers if present while keeping the main title clean and legible. ` +
+          `Output in 2:3 portrait aspect ratio.`
+        );
+      }
+
+      function readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Could not read selected file"));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function uploadPosterFile(titleId, file, updateDb) {
+        if (!titleId) throw new Error("Enter a Title / Slug ID first");
+        if (!file || !file.type.startsWith("image/")) throw new Error("Please select an image file (JPG, PNG, or WebP)");
+        const dataUrl = await readFileAsDataUrl(file);
+        return await apiFetch("/api/admin/upload-poster", {
+          method: "POST",
+          body: JSON.stringify({
+            title_id: titleId,
+            data_url: dataUrl,
+            update_db: updateDb !== false
+          })
+        });
+      }
+
+      async function openPosterModal(item) {
+        activePosterTitle = item;
+        $("poster-modal-heading").textContent = "2:3 Poster — " + item.title;
+        const isCdn = (item.poster_url || "").includes("jsdelivr.net");
+        $("poster-modal-sub").textContent = isCdn
+          ? "Currently using custom GitHub/jsDelivr poster"
+          : "Generate 2:3 poster in Gemini Web App, then upload to GitHub CDN";
+        $("poster-preview-img").src = item.poster_url || "";
+        $("poster-prompt-box").value = buildPosterPrompt(item.title);
+        $("poster-error").classList.add("hidden");
+        $("poster-upload-status").textContent = "";
+        $("poster-file-input").value = "";
+
+        // Resolve Episode 1 or movie YouTube thumbnail URL
+        let thumbUrl = item.poster_url || "";
+        const directYtId = extractYtId(item.play_url) || extractYtId(item.poster_url);
+        if (directYtId) {
+          thumbUrl = `https://i.ytimg.com/vi/${directYtId}/maxresdefault.jpg`;
+        }
+        $("poster-thumb-link").href = thumbUrl || "#";
+        $("poster-thumb-link").classList.toggle("hidden", !thumbUrl);
+        $("poster-modal").classList.remove("hidden");
+
+        // For Simulizi whose poster_url was already replaced with jsDelivr, fetch Ep 1 play_url
+        if (item.type === "simulizi" && !directYtId) {
+          try {
+            const epRes = await apiFetch("/api/admin/episodes?title_id=" + encodeURIComponent(item.id));
+            const firstEp = (epRes.episodes || [])[0];
+            const epYtId = firstEp ? extractYtId(firstEp.play_url) : "";
+            if (epYtId && activePosterTitle && activePosterTitle.id === item.id) {
+              $("poster-thumb-link").href = `https://i.ytimg.com/vi/${epYtId}/maxresdefault.jpg`;
+              $("poster-thumb-link").classList.remove("hidden");
+            }
+          } catch {
+            // Keep existing link
+          }
+        }
+      }
+
+      $("close-poster-modal").addEventListener("click", () => $("poster-modal").classList.add("hidden"));
+      $("done-poster-modal").addEventListener("click", () => $("poster-modal").classList.add("hidden"));
+
+      $("poster-copy-prompt-btn").addEventListener("click", async () => {
+        const text = $("poster-prompt-box").value;
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("2:3 prompt copied to clipboard");
+        } catch {
+          $("poster-prompt-box").select();
+          document.execCommand("copy");
+          showToast("2:3 prompt copied");
+        }
+      });
+
+      $("poster-file-input").addEventListener("change", async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file || !activePosterTitle) return;
+        $("poster-error").classList.add("hidden");
+        $("poster-upload-status").textContent = "Uploading to GitHub CDN...";
+        try {
+          const res = await uploadPosterFile(activePosterTitle.id, file, true);
+          $("poster-preview-img").src = res.poster_url;
+          $("poster-modal-sub").textContent = "Uploaded to GitHub/jsDelivr CDN";
+          $("poster-upload-status").textContent = "Live on jsDelivr!";
+          await loadAll();
+          showToast(`Updated 2:3 poster for "${activePosterTitle.title}"`);
+        } catch (err) {
+          $("poster-upload-status").textContent = "";
+          $("poster-error").textContent = err.message || "Poster upload failed";
+          $("poster-error").classList.remove("hidden");
+        } finally {
+          e.target.value = "";
+        }
+      });
+
+      $("f-poster-file").addEventListener("change", async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const idVal = $("f-id").value.trim() || $("f-title").value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        if (!idVal) {
+          showToast("Enter a Title first before uploading a poster");
+          e.target.value = "";
+          return;
+        }
+        showToast("Uploading poster to GitHub CDN...");
+        try {
+          const res = await uploadPosterFile(idVal, file, Boolean(editingId));
+          $("f-poster-url").value = res.poster_url;
+          if (editingId) await loadAll();
+          showToast("2:3 poster uploaded to jsDelivr!");
+        } catch (err) {
+          showToast("Upload failed: " + err.message);
+        } finally {
+          e.target.value = "";
+        }
+      });
+
       $("titles-tbody").addEventListener("click", async (e) => {
+        const posterBtn = e.target.closest("[data-poster]");
+        if (posterBtn) {
+          const item = titlesData.find((t) => t.id === posterBtn.dataset.poster);
+          if (item) openPosterModal(item);
+          return;
+        }
         const editBtn = e.target.closest("[data-edit]");
         if (editBtn) {
           const item = titlesData.find((t) => t.id === editBtn.dataset.edit);
