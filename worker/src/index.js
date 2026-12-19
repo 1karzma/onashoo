@@ -832,6 +832,518 @@ async function handleAdminUpsertEpisode(request, env) {
   return json({ ok: true }, 200, request, env);
 }
 
+/* ==========================================================================
+   YouTube Data API v3 Importer (Admin)
+   ========================================================================== */
+
+function slugifyTitle(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 96);
+}
+
+function normalizeMatchText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseIsoDuration(iso) {
+  const m = String(iso || "").match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!m) return { seconds: 0, label: "" };
+  const h = Number(m[1] || 0);
+  const min = Number(m[2] || 0);
+  const s = Number(m[3] || 0);
+  const totalSec = h * 3600 + min * 60 + s;
+  const roundedMin = Math.max(1, Math.round(totalSec / 60));
+  if (h > 0) {
+    const remMin = Math.round((totalSec - h * 3600) / 60);
+    return { seconds: totalSec, label: remMin > 0 ? `${h}h ${remMin}m` : `${h}h` };
+  }
+  return { seconds: totalSec, label: `${roundedMin}m` };
+}
+
+function pickBestThumbnail(thumbs) {
+  if (!thumbs || typeof thumbs !== "object") return "";
+  for (const key of ["maxres", "standard", "high", "medium", "default"]) {
+    if (thumbs[key] && thumbs[key].url) return thumbs[key].url;
+  }
+  return "";
+}
+
+function cleanSynopsis(desc) {
+  const raw = String(desc || "").trim();
+  if (!raw) return "";
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^https?:\/\//i.test(l) && !/^#/.test(l) && !/^(subscribe|follow|like|share)\b/i.test(l));
+  const joined = lines.slice(0, 3).join(" ").replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
+  return joined.length > 320 ? joined.slice(0, 317).trimEnd() + "..." : joined;
+}
+
+function parseEpisodeNumbers(videoTitle, defaultSeason = 1) {
+  const t = String(videoTitle || "");
+  const seasonMatch = t.match(/\b(?:season|msimu|s)\s*0*(\d{1,2})\b/i);
+  const season = seasonMatch ? Number(seasonMatch[1]) : defaultSeason;
+
+  const patterns = [
+    /\b(?:sehemu\s*(?:ya)?|episode|ep\.?|kipindi\s*(?:cha)?|part|pt\.?)\s*0*(\d{1,4})\b/i,
+    /\bs\d{1,2}\s*e0*(\d{1,4})\b/i,
+    /#0*(\d{1,4})\b/,
+    /[\|\-\–\—]\s*0*(\d{1,4})\s*$/
+  ];
+  for (const re of patterns) {
+    const m = t.match(re);
+    if (m) return { season, epNum: Number(m[1]) };
+  }
+  return { season, epNum: null };
+}
+
+function videoMatchesTitle(videoTitle, targetTitle) {
+  const normVideo = normalizeMatchText(videoTitle);
+  const normTarget = normalizeMatchText(targetTitle);
+  if (!normTarget) return false;
+  if (normVideo.includes(normTarget)) return true;
+
+  const stop = new Set(["the", "and", "ya", "wa", "za", "la", "na", "kwa", "of", "in", "a", "an"]);
+  const words = normTarget.split(" ").filter((w) => w.length >= 2 && !stop.has(w));
+  if (words.length === 0) return false;
+  return words.every((w) => normVideo.includes(w));
+}
+
+async function ytApiFetch(endpoint, params, apiKey) {
+  const u = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+  }
+  u.searchParams.set("key", apiKey);
+  const res = await fetch(u.toString());
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = (data && data.error && data.error.message) || `YouTube API error (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function resolveYoutubeSource(rawUrl, apiKey) {
+  const trimmed = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed.startsWith("http") ? trimmed : "https://" + trimmed);
+  } catch {
+    throw new Error("Invalid YouTube URL");
+  }
+
+  const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
+  const path = parsed.pathname.replace(/\/+$/, "");
+
+  // Direct video URL
+  if (host === "youtu.be" && path.length > 1) {
+    return { kind: "video", videoId: path.slice(1).split("/")[0] };
+  }
+  if (parsed.searchParams.get("v")) {
+    return { kind: "video", videoId: parsed.searchParams.get("v") };
+  }
+  // Playlist URL
+  if (parsed.searchParams.get("list")) {
+    return { kind: "playlist", playlistId: parsed.searchParams.get("list") };
+  }
+
+  // Channel ID: /channel/UC...
+  const chMatch = path.match(/^\/channel\/(UC[\w-]+)/i);
+  if (chMatch) {
+    const data = await ytApiFetch("channels", { part: "id,snippet,contentDetails", id: chMatch[1] }, apiKey);
+    const ch = (data.items || [])[0];
+    if (!ch) throw new Error("YouTube channel not found");
+    return {
+      kind: "channel",
+      channelId: ch.id,
+      channelTitle: ch.snippet?.title || "",
+      uploadsPlaylistId: ch.contentDetails?.relatedPlaylists?.uploads || ""
+    };
+  }
+
+  // Handle: /@handle
+  const handleMatch = path.match(/^\/(@[^/]+)/);
+  if (handleMatch) {
+    const handle = decodeURIComponent(handleMatch[1]);
+    const data = await ytApiFetch("channels", { part: "id,snippet,contentDetails", forHandle: handle }, apiKey);
+    const ch = (data.items || [])[0];
+    if (!ch) throw new Error(`YouTube channel handle ${handle} not found`);
+    return {
+      kind: "channel",
+      channelId: ch.id,
+      channelTitle: ch.snippet?.title || "",
+      uploadsPlaylistId: ch.contentDetails?.relatedPlaylists?.uploads || ""
+    };
+  }
+
+  // Legacy /user/NAME or /c/NAME or /NAME
+  const seg = path.replace(/^\/(user|c)\//i, "").replace(/^\//, "").split("/")[0];
+  if (seg) {
+    const byUser = await ytApiFetch("channels", { part: "id,snippet,contentDetails", forUsername: seg }, apiKey);
+    if (byUser.items && byUser.items[0]) {
+      const ch = byUser.items[0];
+      return {
+        kind: "channel",
+        channelId: ch.id,
+        channelTitle: ch.snippet?.title || "",
+        uploadsPlaylistId: ch.contentDetails?.relatedPlaylists?.uploads || ""
+      };
+    }
+    const search = await ytApiFetch("search", { part: "snippet", type: "channel", q: seg, maxResults: 1 }, apiKey);
+    const foundId = search.items?.[0]?.id?.channelId;
+    if (foundId) {
+      const data = await ytApiFetch("channels", { part: "id,snippet,contentDetails", id: foundId }, apiKey);
+      const ch = (data.items || [])[0];
+      if (ch) {
+        return {
+          kind: "channel",
+          channelId: ch.id,
+          channelTitle: ch.snippet?.title || "",
+          uploadsPlaylistId: ch.contentDetails?.relatedPlaylists?.uploads || ""
+        };
+      }
+    }
+  }
+
+  throw new Error("Could not recognize YouTube channel, playlist, or video URL");
+}
+
+async function fetchPlaylistVideoIds(playlistId, apiKey, maxPages = 4) {
+  const items = [];
+  let pageToken = "";
+  for (let p = 0; p < maxPages; p++) {
+    const data = await ytApiFetch(
+      "playlistItems",
+      { part: "snippet,contentDetails", playlistId, maxResults: 50, pageToken },
+      apiKey
+    );
+    for (const it of data.items || []) {
+      const videoId = it.contentDetails?.videoId || it.snippet?.resourceId?.videoId;
+      if (videoId) {
+        items.push({
+          videoId,
+          title: it.snippet?.title || "",
+          publishedAt: it.contentDetails?.videoPublishedAt || it.snippet?.publishedAt || ""
+        });
+      }
+    }
+    pageToken = data.nextPageToken || "";
+    if (!pageToken) break;
+  }
+  return items;
+}
+
+async function fetchVideoDetailsBatch(videoIds, apiKey) {
+  const details = [];
+  for (let i = 0; i < videoIds.length; i += 50) {
+    const chunk = videoIds.slice(i, i + 50);
+    const data = await ytApiFetch("videos", { part: "snippet,contentDetails", id: chunk.join(",") }, apiKey);
+    for (const v of data.items || []) {
+      const dur = parseIsoDuration(v.contentDetails?.duration);
+      details.push({
+        videoId: v.id,
+        title: v.snippet?.title || "",
+        description: v.snippet?.description || "",
+        channelTitle: v.snippet?.channelTitle || "",
+        publishedAt: v.snippet?.publishedAt || "",
+        year: Number(String(v.snippet?.publishedAt || "").slice(0, 4)) || new Date().getFullYear(),
+        durationSeconds: dur.seconds,
+        duration: dur.label,
+        thumbnail: pickBestThumbnail(v.snippet?.thumbnails),
+        playUrl: `https://www.youtube.com/watch?v=${v.id}`
+      });
+    }
+  }
+  return details;
+}
+
+async function handleAdminImportYoutube(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+  if (!apiKey) {
+    return json(
+      { ok: false, error: "YOUTUBE_API_KEY secret is not configured on the Worker." },
+      500,
+      request,
+      env
+    );
+  }
+
+  let b;
+  try {
+    b = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400, request, env);
+  }
+
+  const mode = b.mode === "preview" ? "preview" : "publish";
+  const channelUrl = String(b.channel_url || "").trim();
+  const creatorInput = String(b.creator || "").trim();
+  const titleInput = String(b.title || "").trim();
+  const type = b.format === "simulizi" ? "simulizi" : "bongo";
+  const genre = String(b.genre || "").trim();
+  const audio = VALID_AUDIO.has(b.audio) ? b.audio : "Swahili";
+  const defaultSeason = Math.max(1, Number(b.season) || 1);
+  const selectedIds = Array.isArray(b.selected_video_ids) && b.selected_video_ids.length > 0
+    ? new Set(b.selected_video_ids.map((x) => String(x)))
+    : null;
+
+  if (!channelUrl || !titleInput) {
+    return json({ ok: false, error: "channel_url and title are required" }, 400, request, env);
+  }
+
+  const source = await resolveYoutubeSource(channelUrl, apiKey);
+  let matchedIds = [];
+  let channelTitle = source.channelTitle || "";
+
+  if (source.kind === "video") {
+    matchedIds = [source.videoId];
+  } else if (source.kind === "playlist") {
+    const plItems = await fetchPlaylistVideoIds(source.playlistId, apiKey, 4);
+    const filtered = plItems.filter((it) => videoMatchesTitle(it.title, titleInput));
+    matchedIds = (filtered.length > 0 ? filtered : plItems).map((it) => it.videoId);
+  } else {
+    const uploads = source.uploadsPlaylistId
+      ? await fetchPlaylistVideoIds(source.uploadsPlaylistId, apiKey, 4)
+      : [];
+    let filtered = uploads.filter((it) => videoMatchesTitle(it.title, titleInput));
+
+    // Fallback to channel search if not found in latest 200 uploads
+    if (filtered.length === 0) {
+      const searchRes = await ytApiFetch(
+        "search",
+        {
+          part: "snippet",
+          channelId: source.channelId,
+          type: "video",
+          q: titleInput,
+          maxResults: 50
+        },
+        apiKey
+      );
+      filtered = (searchRes.items || [])
+        .map((it) => ({
+          videoId: it.id?.videoId,
+          title: it.snippet?.title || "",
+          publishedAt: it.snippet?.publishedAt || ""
+        }))
+        .filter((it) => it.videoId && videoMatchesTitle(it.title, titleInput));
+    }
+    matchedIds = filtered.map((it) => it.videoId);
+  }
+
+  if (selectedIds) {
+    matchedIds = matchedIds.filter((id) => selectedIds.has(id));
+  }
+
+  if (matchedIds.length === 0) {
+    return json(
+      { ok: false, error: `No videos matching "${titleInput}" were found on this YouTube source.` },
+      404,
+      request,
+      env
+    );
+  }
+
+  const videos = await fetchVideoDetailsBatch(matchedIds, apiKey);
+  if (videos.length === 0) {
+    return json({ ok: false, error: "Matched videos could not be loaded from YouTube." }, 404, request, env);
+  }
+
+  const slugId = slugifyTitle(titleInput) || `title-${Date.now()}`;
+  const creator = creatorInput || channelTitle || videos[0].channelTitle || "";
+
+  let titleRecord;
+  let episodes = [];
+
+  if (type === "bongo") {
+    // Prefer the longest matching video (avoids picking a 2-minute trailer over the full movie)
+    const sorted = [...videos].sort((a, b) => b.durationSeconds - a.durationSeconds);
+    const primary = sorted[0];
+    titleRecord = {
+      id: slugId,
+      title: titleInput,
+      type: "bongo",
+      genre,
+      year: primary.year,
+      rating: "",
+      trending: 0,
+      creator,
+      audio,
+      runtime: primary.duration,
+      play_url: primary.playUrl,
+      poster_url: primary.thumbnail,
+      synopsis: cleanSynopsis(primary.description),
+      status: "published"
+    };
+  } else {
+    // Parse season & episode numbers, sort cleanly, and fill any missing numbers sequentially
+    const parsedEps = videos.map((v) => {
+      const { season, epNum } = parseEpisodeNumbers(v.title, defaultSeason);
+      return { ...v, season, parsedEpNum: epNum };
+    });
+
+    parsedEps.sort((a, b) => {
+      if (a.season !== b.season) return a.season - b.season;
+      if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
+        return a.parsedEpNum - b.parsedEpNum;
+      }
+      if (a.parsedEpNum !== null && b.parsedEpNum === null) return -1;
+      if (a.parsedEpNum === null && b.parsedEpNum !== null) return 1;
+      return String(a.publishedAt).localeCompare(String(b.publishedAt));
+    });
+
+    const usedPerSeason = new Map();
+    const nextNumForSeason = (s) => {
+      if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+      const set = usedPerSeason.get(s);
+      let n = 1;
+      while (set.has(n)) n++;
+      set.add(n);
+      return n;
+    };
+
+    episodes = parsedEps.map((ep) => {
+      const s = ep.season;
+      if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+      const set = usedPerSeason.get(s);
+      let epNum = ep.parsedEpNum;
+      if (!epNum || epNum < 1 || set.has(epNum)) {
+        epNum = nextNumForSeason(s);
+      } else {
+        set.add(epNum);
+      }
+      return {
+        videoId: ep.videoId,
+        title_id: slugId,
+        season: s,
+        episode_number: epNum,
+        episode_title: ep.title,
+        duration: ep.duration,
+        play_url: ep.playUrl,
+        thumbnail: ep.thumbnail,
+        status: "published"
+      };
+    });
+
+    const first = parsedEps[0];
+    titleRecord = {
+      id: slugId,
+      title: titleInput,
+      type: "simulizi",
+      genre,
+      year: first.year,
+      rating: "",
+      trending: 0,
+      creator,
+      audio,
+      runtime: "",
+      play_url: "",
+      poster_url: first.thumbnail,
+      synopsis: cleanSynopsis(first.description),
+      status: "published"
+    };
+  }
+
+  if (mode === "preview") {
+    return json(
+      {
+        ok: true,
+        mode: "preview",
+        title: titleRecord,
+        episodes,
+        matchedCount: videos.length,
+        candidates: type === "bongo" ? videos : undefined
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  // Publish directly to Cloudflare D1
+  const statements = [
+    env.DB.prepare(
+      `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', datetime('now'))
+       ON CONFLICT(id) DO UPDATE SET
+         title = excluded.title,
+         type = excluded.type,
+         genre = CASE WHEN excluded.genre != '' THEN excluded.genre ELSE titles.genre END,
+         year = excluded.year,
+         creator = excluded.creator,
+         audio = excluded.audio,
+         runtime = excluded.runtime,
+         play_url = excluded.play_url,
+         poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE titles.poster_url END,
+         synopsis = CASE WHEN excluded.synopsis != '' THEN excluded.synopsis ELSE titles.synopsis END,
+         status = 'published',
+         updated_at = datetime('now')`
+    ).bind(
+      titleRecord.id,
+      titleRecord.title,
+      titleRecord.type,
+      titleRecord.genre,
+      titleRecord.year,
+      titleRecord.rating,
+      titleRecord.trending,
+      titleRecord.creator,
+      titleRecord.audio,
+      titleRecord.runtime,
+      titleRecord.play_url,
+      titleRecord.poster_url,
+      titleRecord.synopsis
+    )
+  ];
+
+  for (const ep of episodes) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO episodes (title_id, season, episode_number, episode_title, duration, play_url, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'published')
+         ON CONFLICT(title_id, season, episode_number) DO UPDATE SET
+           episode_title = excluded.episode_title,
+           duration = excluded.duration,
+           play_url = excluded.play_url,
+           status = 'published'`
+      ).bind(
+        ep.title_id,
+        ep.season,
+        ep.episode_number,
+        ep.episode_title,
+        ep.duration,
+        ep.play_url
+      )
+    );
+  }
+
+  await env.DB.batch(statements);
+
+  return json(
+    {
+      ok: true,
+      mode: "publish",
+      title: titleRecord,
+      episodesImported: episodes.length
+    },
+    200,
+    request,
+    env
+  );
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -892,6 +1404,9 @@ export default {
       }
       if (request.method === "POST" && path === "/api/admin/episodes") {
         return await handleAdminUpsertEpisode(request, env);
+      }
+      if (request.method === "POST" && path === "/api/admin/import-youtube") {
+        return await handleAdminImportYoutube(request, env);
       }
       if (request.method === "DELETE" && path.startsWith("/api/admin/episodes/")) {
         if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);

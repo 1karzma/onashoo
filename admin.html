@@ -546,6 +546,7 @@
                 <option value="bongo">Bongo Movies</option>
                 <option value="simulizi">Simulizi</option>
               </select>
+              <button id="yt-import-btn" class="btn btn-ghost">▶ Import from YouTube</button>
               <button id="add-title-btn" class="btn btn-primary">+ Add Title</button>
             </div>
           </div>
@@ -753,6 +754,76 @@
           <tbody id="ep-tbody"></tbody>
         </table>
       </div>
+    </div>
+  </div>
+
+  <!-- YOUTUBE AUTO-IMPORT MODAL -->
+  <div id="yt-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width: 740px;">
+      <div class="modal-header">
+        <div>
+          <h3>Import from YouTube</h3>
+          <div class="card-sub">Auto-fills metadata &amp; episodes and publishes immediately to D1</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="close-yt-modal">✕</button>
+      </div>
+      <form id="yt-form">
+        <div class="form-grid">
+          <div class="field form-full">
+            <label for="yt-url">YouTube Channel, Playlist, or Video URL *</label>
+            <input id="yt-url" class="input" type="url" required placeholder="https://www.youtube.com/@ChannelHandle or playlist/video link" />
+          </div>
+          <div class="field">
+            <label for="yt-creator">Creator / Director Name *</label>
+            <input id="yt-creator" class="input" required placeholder="e.g. Felix Mwenda" />
+          </div>
+          <div class="field">
+            <label for="yt-title">Show / Movie Title *</label>
+            <input id="yt-title" class="input" required placeholder="e.g. Siri ya Bandari" />
+          </div>
+          <div class="field">
+            <label for="yt-format">Format *</label>
+            <select id="yt-format" class="select">
+              <option value="bongo">Bongo Movie</option>
+              <option value="simulizi">Simulizi (Series)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="yt-genre">Genre (optional)</label>
+            <input id="yt-genre" class="input" placeholder="e.g. Drama · Thriller" />
+          </div>
+          <div class="field">
+            <label for="yt-audio">Audio</label>
+            <select id="yt-audio" class="select">
+              <option value="Swahili">Swahili</option>
+              <option value="Swahili · EN">Swahili · EN</option>
+              <option value="English">English</option>
+              <option value="Swahili · Sub EN">Swahili · Sub EN</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+          <div class="field hidden" id="yt-season-wrap">
+            <label for="yt-season">Default Season #</label>
+            <input id="yt-season" class="input" type="number" min="1" value="1" />
+          </div>
+        </div>
+
+        <div id="yt-error" class="error-msg hidden"></div>
+
+        <div id="yt-preview-box" class="hidden" style="margin-top: 16px; border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: var(--bg);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
+            <strong id="yt-preview-summary" style="font-size:0.9rem;">Matched Videos</strong>
+            <span class="pill pill-published">Will Publish Live</span>
+          </div>
+          <div id="yt-preview-list" style="max-height: 240px; overflow-y: auto; display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="cancel-yt-modal">Cancel</button>
+          <button type="button" class="btn btn-ghost" id="yt-preview-btn">Preview Matches</button>
+          <button type="submit" class="btn btn-primary" id="yt-publish-btn">Import &amp; Publish Now</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -1248,6 +1319,117 @@
       $("close-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("cancel-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("close-ep-modal").addEventListener("click", () => $("ep-modal").classList.add("hidden"));
+
+      // YouTube Auto-Import Modal
+      function resetYtModal() {
+        $("yt-error").classList.add("hidden");
+        $("yt-preview-box").classList.add("hidden");
+        $("yt-preview-list").innerHTML = "";
+        $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
+      }
+
+      $("yt-import-btn").addEventListener("click", () => {
+        $("yt-form").reset();
+        resetYtModal();
+        $("yt-modal").classList.remove("hidden");
+        $("yt-url").focus();
+      });
+      $("close-yt-modal").addEventListener("click", () => $("yt-modal").classList.add("hidden"));
+      $("cancel-yt-modal").addEventListener("click", () => $("yt-modal").classList.add("hidden"));
+      $("yt-format").addEventListener("change", () => {
+        $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
+        $("yt-preview-box").classList.add("hidden");
+      });
+
+      function buildYtPayload(mode) {
+        const payload = {
+          mode,
+          channel_url: $("yt-url").value.trim(),
+          creator: $("yt-creator").value.trim(),
+          title: $("yt-title").value.trim(),
+          format: $("yt-format").value,
+          genre: $("yt-genre").value.trim(),
+          audio: $("yt-audio").value,
+          season: Number($("yt-season").value) || 1
+        };
+        const checkedBoxes = Array.from(document.querySelectorAll("#yt-preview-list input[type=checkbox]:checked"));
+        if (!$("yt-preview-box").classList.contains("hidden") && checkedBoxes.length > 0) {
+          payload.selected_video_ids = checkedBoxes.map((cb) => cb.value);
+        }
+        return payload;
+      }
+
+      async function runYtImport(mode) {
+        $("yt-error").classList.add("hidden");
+        $("yt-preview-btn").disabled = true;
+        $("yt-publish-btn").disabled = true;
+        const origPublishText = $("yt-publish-btn").textContent;
+        $("yt-publish-btn").textContent = mode === "preview" ? "Fetching..." : "Publishing...";
+
+        try {
+          const res = await apiFetch("/api/admin/import-youtube", {
+            method: "POST",
+            body: JSON.stringify(buildYtPayload(mode))
+          });
+
+          if (mode === "preview") {
+            const list = $("yt-preview-list");
+            if (res.title.type === "simulizi") {
+              $("yt-preview-summary").textContent = `${res.title.title} — ${res.episodes.length} episode(s) matched`;
+              list.innerHTML = res.episodes
+                .map(
+                  (ep) => `
+                  <label style="display:flex; align-items:center; gap:10px; font-size:0.84rem; padding:6px 8px; border-radius:8px; background:var(--surface);">
+                    <input type="checkbox" value="${esc(ep.videoId)}" checked />
+                    <span class="pill pill-simulizi">S${ep.season}E${String(ep.episode_number).padStart(2, "0")}</span>
+                    <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(ep.episode_title)}</span>
+                    <span style="color:var(--muted);">${esc(ep.duration)}</span>
+                  </label>`
+                )
+                .join("");
+            } else {
+              const items = res.candidates && res.candidates.length ? res.candidates : [
+                { videoId: "", title: res.title.title, duration: res.title.runtime, playUrl: res.title.play_url }
+              ];
+              $("yt-preview-summary").textContent = `${res.title.title} — Best match (${res.title.runtime || "Movie"})`;
+              list.innerHTML = items
+                .map(
+                  (v, idx) => `
+                  <label style="display:flex; align-items:center; gap:10px; font-size:0.84rem; padding:6px 8px; border-radius:8px; background:var(--surface);">
+                    <input type="checkbox" value="${esc(v.videoId)}" ${idx === 0 ? "checked" : ""} />
+                    <span class="pill pill-bongo">${idx === 0 ? "Selected" : "Alt"}</span>
+                    <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(v.title)}</span>
+                    <span style="color:var(--muted);">${esc(v.duration)}</span>
+                  </label>`
+                )
+                .join("");
+            }
+            $("yt-preview-box").classList.remove("hidden");
+          } else {
+            $("yt-modal").classList.add("hidden");
+            await loadAll();
+            const epNote = res.title.type === "simulizi" ? ` (${res.episodesImported} episodes)` : "";
+            showToast(`Published "${res.title.title}"${epNote}`);
+          }
+        } catch (err) {
+          $("yt-error").textContent = err.message || "YouTube import failed";
+          $("yt-error").classList.remove("hidden");
+        } finally {
+          $("yt-preview-btn").disabled = false;
+          $("yt-publish-btn").disabled = false;
+          $("yt-publish-btn").textContent = origPublishText;
+        }
+      }
+
+      $("yt-preview-btn").addEventListener("click", () => {
+        if (!$("yt-form").reportValidity()) return;
+        runYtImport("preview");
+      });
+
+      $("yt-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        runYtImport("publish");
+      });
 
       $("refresh-btn").addEventListener("click", async () => {
         try {
