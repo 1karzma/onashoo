@@ -628,10 +628,14 @@
         const prog = getSimuliziProgress(show);
         const ep = prog.nextEp;
         const metaText = `S${ep.season} · ${ep.code} · ${t("nextEpisode")}`;
+        const ytId = getYouTubeVideoId(ep.playUrl);
+        const thumbSrc = ytId
+          ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
+          : show.poster;
         html += `
           <article class="up-next-card" data-open-title="${esc(show.id)}">
             <div class="up-next-thumb">
-              <img src="${show.poster}" alt="${esc(show.title)}" loading="lazy" />
+              <img src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(show.poster)}"` : ""} alt="${esc(show.title)} · ${esc(ep.code)}" loading="lazy" />
             </div>
             <div class="up-next-body">
               <div class="up-next-title">${esc(show.title)}</div>
@@ -1149,6 +1153,7 @@
       }
     }
 
+    attachThumbFallbacks(main);
     bindMainEvents();
   }
 
