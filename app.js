@@ -3,7 +3,9 @@
    ========================================================================== */
 
 (function () {
-  const STORAGE_KEY = "onashoo_state_v1";
+  const STORAGE_KEY = "onashoo_state_v2";
+  const LEGACY_STORAGE_KEY = "onashoo_state_v1";
+  const SESSION_TOKEN_KEY = "onashoo_session_token";
   const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
   const CACHED_CATALOG =
     typeof window.ONASHOO_GET_CACHED_CATALOG === "function" ? window.ONASHOO_GET_CACHED_CATALOG() : null;
@@ -65,10 +67,15 @@
       noResultsTitle: "No matches found",
       noResultsSub: "Try another title, genre, or category.",
       authSubtitle: "Track your Bongo Movies and Simulizi in one place.",
-      continueGoogle: "Continue with Google",
+      signInBtn: "Sign In",
+      signingIn: "Signing in...",
+      emailPlaceholder: "Email address",
+      usernameOptionalPlaceholder: "Username (optional)",
+      authErrorEmail: "Please enter a valid email address.",
+      authErrorNetwork: "Could not sign in right now. Please try again.",
       toastSaved: "Profile updated",
       toastSignedOut: "Signed out",
-      toastSignedIn: "Signed in with Google",
+      toastSignedIn: "Signed in",
       toastTracked: "Added to Home",
       toastUntracked: "Removed from Home",
       toastCaughtUp: "Marked {range} as watched",
@@ -126,10 +133,15 @@
       noResultsTitle: "Hakuna matokeo",
       noResultsSub: "Jaribu jina jingine au kategoria nyingine.",
       authSubtitle: "Fuatilia Bongo Movies na Simulizi zako sehemu moja.",
-      continueGoogle: "Endelea na Google",
+      signInBtn: "Ingia",
+      signingIn: "Inaingia...",
+      emailPlaceholder: "Barua pepe",
+      usernameOptionalPlaceholder: "Jina la mtumiaji (hiari)",
+      authErrorEmail: "Tafadhali weka barua pepe sahihi.",
+      authErrorNetwork: "Imeshindwa kuingia sasa hivi. Tafadhali jaribu tena.",
       toastSaved: "Wasifu umehifadhiwa",
       toastSignedOut: "Umeondoka kwenye akaunti",
-      toastSignedIn: "Umeingia kupitia Google",
+      toastSignedIn: "Umeingia",
       toastTracked: "Imeongezwa Nyumbani",
       toastUntracked: "Imeondolewa Nyumbani",
       toastCaughtUp: "Zimewekwa {range} kuwa zimetazamwa",
@@ -139,25 +151,17 @@
   };
 
   function createDefaultState() {
-    // Pre-populate realistic tracked items matching the Onashoo mockups
-    const nightfall = CATALOG.find((x) => x.id === "nightfall");
-    const nightfallS1Ids =
-      nightfall && nightfall.seasons && nightfall.seasons[0]
-        ? nightfall.seasons[0].episodes.map((e) => e.id)
-        : [];
-    const nightfallS2Watched = ["s2e1", "s2e2", "s2e3", "s2e4"];
-    const detectiveWatched = ["s1e1", "s1e2", "s1e3", "s1e4", "s1e5", "s1e6", "s1e7"];
-
     return {
       activeTab: "home",
       homeFilter: "all", // all | bongo | simulizi
       discoverTab: "trending", // trending | bongo | simulizi
       searchQuery: "",
-      signedIn: true,
-      sessionExpiresAt: Date.now() + SESSION_DURATION_MS,
+      signedIn: false,
+      sessionExpiresAt: null,
       user: {
-        username: "amanik",
-        email: "amanik@gmail.com",
+        userId: "",
+        username: "",
+        email: "",
         avatarDataUrl: ""
       },
       prefs: {
@@ -165,16 +169,38 @@
         autoTrackWatched: true,
         lang: "en" // en | sw
       },
-      trackedIds: ["nightfall", "gritty-detective", "the-horizon", "echoes", "outer-space"],
-      watchedMovieIds: ["machozi-ya-dhahabu", "safari-ya-pwani"],
-      watchedEpisodes: {
-        nightfall: [...nightfallS1Ids, ...nightfallS2Watched],
-        "gritty-detective": [...detectiveWatched]
-      }
+      trackedIds: [],
+      watchedMovieIds: [],
+      watchedEpisodes: {}
     };
   }
 
+  function getSessionToken() {
+    try {
+      return localStorage.getItem(SESSION_TOKEN_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function setSessionToken(token) {
+    try {
+      if (token) {
+        localStorage.setItem(SESSION_TOKEN_KEY, token);
+      } else {
+        localStorage.removeItem(SESSION_TOKEN_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   function loadState() {
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return createDefaultState();
@@ -187,13 +213,14 @@
         prefs: { ...def.prefs, ...(parsed.prefs || {}) },
         watchedEpisodes: { ...def.watchedEpisodes, ...(parsed.watchedEpisodes || {}) }
       };
-      if (merged.signedIn) {
-        if (!merged.sessionExpiresAt) {
-          merged.sessionExpiresAt = Date.now() + SESSION_DURATION_MS;
-        } else if (Date.now() > Number(merged.sessionExpiresAt)) {
-          merged.signedIn = false;
-          merged.sessionExpiresAt = null;
-        }
+      const hasToken = Boolean(getSessionToken());
+      if (!hasToken || !merged.user.email) {
+        merged.signedIn = false;
+        merged.sessionExpiresAt = null;
+      } else if (merged.signedIn && merged.sessionExpiresAt && Date.now() > Number(merged.sessionExpiresAt)) {
+        merged.signedIn = false;
+        merged.sessionExpiresAt = null;
+        setSessionToken("");
       }
       return merged;
     } catch {
@@ -204,12 +231,75 @@
   let state = loadState();
   let activeModal = null; // { type: 'title' | 'editProfile' | 'manageAccount', id?, season?, catchUp?, showDevices? }
   let toastTimer = null;
+  let syncTimer = null;
 
-  function saveState() {
+  function applyRemoteUser(apiUser, expiresAtIso) {
+    if (!apiUser) return;
+    state.signedIn = true;
+    state.sessionExpiresAt = expiresAtIso ? new Date(expiresAtIso).getTime() : Date.now() + SESSION_DURATION_MS;
+    state.user = {
+      userId: apiUser.userId || state.user.userId || "",
+      username: apiUser.username || (apiUser.email ? apiUser.email.split("@")[0] : "viewer"),
+      email: apiUser.email || state.user.email || "",
+      avatarDataUrl: apiUser.avatarUrl || state.user.avatarDataUrl || ""
+    };
+    if (apiUser.prefs && typeof apiUser.prefs === "object") {
+      state.prefs = {
+        ...state.prefs,
+        lang: apiUser.prefs.lang === "sw" ? "sw" : "en",
+        episodeReminders:
+          apiUser.prefs.episodeReminders !== undefined
+            ? Boolean(apiUser.prefs.episodeReminders)
+            : state.prefs.episodeReminders,
+        autoTrackWatched:
+          apiUser.prefs.autoTrackWatched !== undefined
+            ? Boolean(apiUser.prefs.autoTrackWatched)
+            : state.prefs.autoTrackWatched
+      };
+    }
+    if (Array.isArray(apiUser.trackedIds)) state.trackedIds = apiUser.trackedIds;
+    if (Array.isArray(apiUser.watchedMovieIds)) state.watchedMovieIds = apiUser.watchedMovieIds;
+    if (apiUser.watchedEpisodes && typeof apiUser.watchedEpisodes === "object") {
+      state.watchedEpisodes = apiUser.watchedEpisodes;
+    }
+  }
+
+  function scheduleServerSync() {
+    const apiBase = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
+    const token = getSessionToken();
+    if (!apiBase || !token || !state.signedIn) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => {
+      const avatarToSend =
+        state.user.avatarDataUrl && !state.user.avatarDataUrl.startsWith("data:")
+          ? state.user.avatarDataUrl
+          : "";
+      fetch(apiBase + "/api/me/state", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + token
+        },
+        body: JSON.stringify({
+          username: state.user.username,
+          avatarUrl: avatarToSend,
+          prefs: state.prefs,
+          trackedIds: state.trackedIds,
+          watchedMovieIds: state.watchedMovieIds,
+          watchedEpisodes: state.watchedEpisodes
+        })
+      }).catch(() => {});
+    }, 400);
+  }
+
+  function saveState(skipRemoteSync) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // Ignore storage quota errors
+    }
+    if (!skipRemoteSync) {
+      scheduleServerSync();
     }
   }
 
@@ -951,6 +1041,14 @@
     if (authOverlay) {
       authOverlay.classList.toggle("hidden", state.signedIn);
     }
+    const authEmailInput = document.getElementById("auth-email");
+    if (authEmailInput) {
+      authEmailInput.placeholder = t("emailPlaceholder");
+    }
+    const authUsernameInput = document.getElementById("auth-username");
+    if (authUsernameInput) {
+      authUsernameInput.placeholder = t("usernameOptionalPlaceholder");
+    }
   }
 
   function renderMain() {
@@ -1270,11 +1368,22 @@
       const signOutBtn = document.getElementById("btn-sign-out");
       if (signOutBtn) {
         signOutBtn.addEventListener("click", () => {
-          state.signedIn = false;
-          state.sessionExpiresAt = null;
-          saveState();
+          const apiBase = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
+          const token = getSessionToken();
+          if (apiBase && token) {
+            fetch(apiBase + "/api/auth/logout", {
+              method: "POST",
+              headers: { Authorization: "Bearer " + token }
+            }).catch(() => {});
+          }
+          clearTimeout(syncTimer);
+          setSessionToken("");
+          const currentLang = state.prefs.lang;
+          state = createDefaultState();
+          state.prefs.lang = currentLang;
+          saveState(true);
           closeModal();
-          renderNavAndStaticI18n();
+          renderAll();
           showToast(t("toastSignedOut"));
         });
       }
@@ -1309,19 +1418,109 @@
       if (e.key === "Escape" && activeModal) closeModal();
     });
 
-    // Gmail Sign-In Button
-    const googleBtn = document.getElementById("btn-google-signin");
-    if (googleBtn) {
-      googleBtn.addEventListener("click", () => {
-        state.signedIn = true;
-        state.sessionExpiresAt = Date.now() + SESSION_DURATION_MS;
-        saveState();
-        renderAll();
-        showToast(t("toastSignedIn"));
+    // Real User Sign-In Form (Cloudflare Workers + D1 /api/auth/session)
+    const authForm = document.getElementById("auth-form");
+    if (authForm) {
+      authForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const emailInput = document.getElementById("auth-email");
+        const usernameInput = document.getElementById("auth-username");
+        const errEl = document.getElementById("auth-error");
+        const submitBtn = document.getElementById("btn-auth-signin");
+
+        const email = (emailInput ? emailInput.value : "").trim().toLowerCase();
+        const rawUsername = (usernameInput ? usernameInput.value : "")
+          .replace(/\s+/g, "")
+          .replace(/^@+/, "")
+          .trim();
+
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          if (errEl) {
+            errEl.textContent = t("authErrorEmail");
+            errEl.classList.remove("hidden");
+          }
+          if (emailInput) emailInput.focus();
+          return;
+        }
+
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.classList.add("hidden");
+        }
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = t("signingIn");
+        }
+
+        try {
+          const apiBase = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
+          const res = await fetch(apiBase + "/api/auth/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email,
+              username: rawUsername || email.split("@")[0],
+              language: state.prefs.lang
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok || !data.token) {
+            throw new Error(data.error || t("authErrorNetwork"));
+          }
+
+          setSessionToken(data.token);
+          applyRemoteUser(data.user, data.expiresAt);
+          saveState(true);
+          if (emailInput) emailInput.value = "";
+          if (usernameInput) usernameInput.value = "";
+          renderAll();
+          showToast(t("toastSignedIn"));
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err && err.message ? err.message : t("authErrorNetwork");
+            errEl.classList.remove("hidden");
+          }
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = t("signInBtn");
+          }
+        }
       });
     }
 
     renderAll();
+
+    // Verify existing session and hydrate latest user state from Cloudflare D1
+    const existingToken = getSessionToken();
+    const apiBaseForAuth = (window.ONASHOO_API_BASE || "").replace(/\/+$/, "");
+    if (existingToken && apiBaseForAuth) {
+      fetch(apiBaseForAuth + "/api/me", {
+        headers: { Authorization: "Bearer " + existingToken },
+        cache: "no-store"
+      })
+        .then(async (res) => {
+          if (res.status === 401) {
+            setSessionToken("");
+            const currentLang = state.prefs.lang;
+            state = createDefaultState();
+            state.prefs.lang = currentLang;
+            saveState(true);
+            renderAll();
+            return;
+          }
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data && data.ok && data.user) {
+            applyRemoteUser(data.user, data.expiresAt);
+            saveState(true);
+            renderAll();
+          }
+        })
+        .catch(() => {
+          // Keep cached session if offline
+        });
+    }
 
     // Global click listener for play analytics tracking
     document.addEventListener("click", (e) => {

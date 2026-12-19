@@ -67,7 +67,7 @@
       <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true"></div>
     </div>
 
-    <!-- Signed-Out Gmail Sign-In Overlay -->
+    <!-- Signed-Out Sign-In Overlay -->
     <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-label="Sign in to Onashoo">
       <div class="auth-card">
         <div class="brand-lockup auth-brand">
@@ -83,12 +83,31 @@
           <span class="brand-name">Onashoo</span>
         </div>
         <p class="auth-subtitle" data-i18n="authSubtitle">Track your Bongo Movies and Simulizi in one place.</p>
-        <button id="btn-google-signin" class="btn-primary-pill auth-btn" type="button">
-          <svg class="google-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M21.35 11.1H12v2.95h5.35c-.45 2.4-2.55 3.95-5.35 3.95a6 6 0 1 1 0-12c1.55 0 2.95.6 4.02 1.56l2.15-2.15A9 9 0 1 0 12 21c4.95 0 9.1-3.55 9.1-9 0-.3-.02-.6-.05-.9z" fill="currentColor"/>
-          </svg>
-          <span data-i18n="continueGoogle">Continue with Google</span>
-        </button>
+        <form id="auth-form" class="auth-form" novalidate>
+          <input
+            id="auth-email"
+            class="auth-input"
+            type="email"
+            inputmode="email"
+            autocomplete="email"
+            required
+            placeholder="Email address"
+            aria-label="Email address"
+          />
+          <input
+            id="auth-username"
+            class="auth-input"
+            type="text"
+            autocomplete="username"
+            maxlength="48"
+            placeholder="Username (optional)"
+            aria-label="Username (optional)"
+          />
+          <div id="auth-error" class="auth-error hidden" role="alert"></div>
+          <button id="btn-auth-signin" class="btn-primary-pill auth-btn" type="submit">
+            <span data-i18n="signInBtn">Sign In</span>
+          </button>
+        </form>
       </div>
     </div>
 
