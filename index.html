@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#161718" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Onashoo</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header (Centered Onashoo Logo, No Notifications) -->
+    <header class="app-header">
+      <div class="brand-lockup" role="banner" aria-label="Onashoo">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.25" stroke="currentColor" stroke-width="1.8" />
+          <circle cx="12" cy="7.5" r="1.45" fill="currentColor" />
+          <circle cx="16.25" cy="10.6" r="1.45" fill="currentColor" />
+          <circle cx="14.6" cy="15.6" r="1.45" fill="currentColor" />
+          <circle cx="9.4" cy="15.6" r="1.45" fill="currentColor" />
+          <circle cx="7.75" cy="10.6" r="1.45" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.15" fill="currentColor" />
+        </svg>
+        <span class="brand-name">Onashoo</span>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main id="main-content" class="app-main" role="main"></main>
+
+    <!-- Bottom Navigation Bar (3 Tabs: Home, Discover, Profile) -->
+    <nav class="bottom-nav" aria-label="Primary Navigation">
+      <button class="nav-item active" data-tab="home" aria-current="page">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 10.5L12 3l9 7.5" />
+          <path d="M5.5 9.5V20a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.5" />
+          <path d="M9.5 21v-6.5h5V21" />
+        </svg>
+        <span class="nav-label" data-i18n="navHome">Home</span>
+      </button>
+
+      <button class="nav-item" data-tab="discover">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.25" />
+          <polygon points="15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2" />
+        </svg>
+        <span class="nav-label" data-i18n="navDiscover">Discover</span>
+      </button>
+
+      <button class="nav-item" data-tab="profile">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="8.25" r="3.75" />
+          <path d="M4.75 20c.85-3.65 3.65-5.75 7.25-5.75s6.4 2.1 7.25 5.75" />
+        </svg>
+        <span class="nav-label" data-i18n="navProfile">Profile</span>
+      </button>
+    </nav>
+
+    <!-- Bottom Sheet Modal Backdrop & Container -->
+    <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+      <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true"></div>
+    </div>
+
+    <!-- Signed-Out Gmail Sign-In Overlay -->
+    <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-label="Sign in to Onashoo">
+      <div class="auth-card">
+        <div class="brand-lockup auth-brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.25" stroke="currentColor" stroke-width="1.8" />
+            <circle cx="12" cy="7.5" r="1.45" fill="currentColor" />
+            <circle cx="16.25" cy="10.6" r="1.45" fill="currentColor" />
+            <circle cx="14.6" cy="15.6" r="1.45" fill="currentColor" />
+            <circle cx="9.4" cy="15.6" r="1.45" fill="currentColor" />
+            <circle cx="7.75" cy="10.6" r="1.45" fill="currentColor" />
+            <circle cx="12" cy="12" r="1.15" fill="currentColor" />
+          </svg>
+          <span class="brand-name">Onashoo</span>
+        </div>
+        <p class="auth-subtitle" data-i18n="authSubtitle">Track your Bongo Movies and Simulizi in one place.</p>
+        <button id="btn-google-signin" class="btn-primary-pill auth-btn" type="button">
+          <svg class="google-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M21.35 11.1H12v2.95h5.35c-.45 2.4-2.55 3.95-5.35 3.95a6 6 0 1 1 0-12c1.55 0 2.95.6 4.02 1.56l2.15-2.15A9 9 0 1 0 12 21c4.95 0 9.1-3.55 9.1-9 0-.3-.02-.6-.05-.9z" fill="currentColor"/>
+          </svg>
+          <span data-i18n="continueGoogle">Continue with Google</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Subtle Toast Notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "Onashoo",
+  "short_name": "Onashoo",
+  "description": "Mobile-first Bongo Movies and Simulizi tracker & streaming guide.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#161718",
+  "theme_color": "#161718",
+  "orientation": "portrait"
+}
