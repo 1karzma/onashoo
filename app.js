@@ -328,6 +328,61 @@
     return item.seasons.flatMap((s) => s.episodes);
   }
 
+  function getYouTubeVideoId(url) {
+    if (!url || typeof url !== "string") return null;
+    try {
+      const u = new URL(url.trim());
+      const host = u.hostname.replace(/^www\./, "").toLowerCase();
+      let id = null;
+      if (host === "youtu.be") {
+        id = u.pathname.split("/").filter(Boolean)[0] || null;
+      } else if (
+        host === "youtube.com" ||
+        host === "m.youtube.com" ||
+        host === "music.youtube.com" ||
+        host === "youtube-nocookie.com"
+      ) {
+        if (u.pathname === "/watch") {
+          id = u.searchParams.get("v");
+        } else {
+          const m = u.pathname.match(/^\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{11})/);
+          if (m) id = m[1];
+        }
+      }
+      if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) return id;
+    } catch {
+      // ignore invalid URLs
+    }
+    return null;
+  }
+
+  function attachThumbFallbacks(root) {
+    if (!root) return;
+    root.querySelectorAll("img[data-yt-id]").forEach((img) => {
+      const vid = img.getAttribute("data-yt-id");
+      const fallback = img.getAttribute("data-fallback-src") || "";
+      const stepDown = () => {
+        const stage = Number(img.getAttribute("data-yt-stage") || "0");
+        if (stage === 0 && vid) {
+          img.setAttribute("data-yt-stage", "1");
+          img.src = `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`;
+        } else if (stage < 2 && fallback) {
+          img.setAttribute("data-yt-stage", "2");
+          img.src = fallback;
+        }
+      };
+      img.addEventListener("error", stepDown);
+      img.addEventListener("load", () => {
+        if (Number(img.getAttribute("data-yt-stage") || "0") === 0 && img.naturalWidth <= 120) {
+          stepDown();
+        }
+      });
+      if (img.complete && img.naturalWidth <= 120) {
+        stepDown();
+      }
+    });
+  }
+
   function getWatchedEpSet(itemId) {
     return new Set(state.watchedEpisodes[itemId] || []);
   }
@@ -847,8 +902,15 @@
         const epsHtml = seasonEps
           .map((ep) => {
             const isChecked = watchedSet.has(ep.id);
+            const ytId = getYouTubeVideoId(ep.playUrl);
+            const thumbSrc = ytId
+              ? `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`
+              : item.poster;
             return `
               <div class="episode-row">
+                <a class="episode-thumb" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(ep.code)}">
+                  <img src="${esc(thumbSrc)}"${ytId ? ` data-yt-id="${esc(ytId)}" data-fallback-src="${esc(item.poster)}"` : ""} alt="${esc(ep.code)} · ${esc(ep.title)}" loading="lazy" />
+                </a>
                 <div class="episode-info">
                   <div class="episode-title">${esc(ep.code)} · ${esc(ep.title)}</div>
                   <div class="episode-dur">${esc(ep.duration)}</div>
@@ -1113,6 +1175,7 @@
       panel.innerHTML = renderManageAccountSheet(activeModal);
     }
 
+    attachThumbFallbacks(panel);
     bindModalEvents();
   }
 
