@@ -18,10 +18,10 @@
   --text-muted: #686c72;
   --accent-mono: #b8bdc2;
 
-  /* Active tab, ON toggle, quick-play & selected highlight matte steel blue */
-  --tab-active-bg: #1f3d5c;
-  --tab-active-border: #3b74ad;
-  --tab-active-hover: #264a70;
+  /* Active tab, ON toggle, quick-play & selected highlight — 1K Theme */
+  --tab-active-bg: #1e3a5f;
+  --tab-active-border: #5b9bd5;
+  --tab-active-hover: #274b7a;
 
   --radius-sm: 6px;
   --radius-row: 10px;
@@ -1447,6 +1447,51 @@ button.settings-row:hover {
   flex-direction: column;
   gap: 8px;
   margin-top: 4px;
+}
+
+.rating-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-row);
+}
+
+.rating-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.rating-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rating-star-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-control);
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--ease-snap), border-color var(--ease-snap), color var(--ease-snap);
+}
+
+.rating-star-btn:hover,
+.rating-star-btn.active {
+  background-color: var(--tab-active-bg);
+  border-color: var(--tab-active-border);
+  color: #e5e7eb;
 }
 
 /* Manage Account Modal */

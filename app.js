@@ -23,6 +23,7 @@
       all: "All",
       bongoMovies: "Bongo Movies",
       simulizi: "Simulizi",
+      newTab: "New",
       trending: "Trending",
       upNext: "Up Next",
       nextEpisode: "Next Episode",
@@ -42,7 +43,11 @@
       cancel: "Cancel",
       email: "Email",
       connectedDevices: "Connected Devices",
-      activeDevices: "2 active",
+      activeDevices: "1 active",
+      deviceCurrent: "Current session",
+      rateTitle: "Your Rating",
+      rateHint: "Tap 1–5 to rate",
+      toastRated: "Rated {score}/5",
       signOut: "Sign Out",
       playMovie: "Play Movie",
       play: "Play",
@@ -85,6 +90,7 @@
       all: "Zote",
       bongoMovies: "Bongo Movies",
       simulizi: "Simulizi",
+      newTab: "Mpya",
       trending: "Zinazovuma",
       upNext: "Inayofuata",
       nextEpisode: "Sehemu Inayofuata",
@@ -104,7 +110,11 @@
       cancel: "Ghairi",
       email: "Barua pepe",
       connectedDevices: "Vifaa Vilivyounganishwa",
-      activeDevices: "2 viko hewani",
+      activeDevices: "1 kiko hewani",
+      deviceCurrent: "Kipindi cha sasa",
+      rateTitle: "Ukadiriaji Wako",
+      rateHint: "Gusa 1–5 kukadiria",
+      toastRated: "Umekadiria {score}/5",
       signOut: "Ondoka",
       playMovie: "Cheza Filamu",
       play: "Cheza",
@@ -163,7 +173,9 @@
       },
       trackedIds: [],
       watchedMovieIds: [],
-      watchedEpisodes: {}
+      watchedEpisodes: {},
+      ratings: {},
+      devices: []
     };
   }
 
@@ -203,7 +215,9 @@
         ...parsed,
         user: { ...def.user, ...(parsed.user || {}) },
         prefs: { ...def.prefs, ...(parsed.prefs || {}) },
-        watchedEpisodes: { ...def.watchedEpisodes, ...(parsed.watchedEpisodes || {}) }
+        watchedEpisodes: { ...def.watchedEpisodes, ...(parsed.watchedEpisodes || {}) },
+        ratings: { ...def.ratings, ...(parsed.ratings || {}) },
+        devices: Array.isArray(parsed.devices) ? parsed.devices : def.devices
       };
       const hasToken = Boolean(getSessionToken());
       if (!hasToken || !merged.user.email) {
@@ -698,11 +712,37 @@
      Render: Discover Page
      ======================================================================== */
 
+  function parseCreatedAt(item) {
+    if (!item || !item.createdAt) return 0;
+    const ms = Date.parse(item.createdAt);
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+
+  function getCurrentDeviceLabel() {
+    const ua = navigator.userAgent || "";
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    let browser = "Browser";
+    if (/Edg\//i.test(ua)) browser = "Edge";
+    else if (/OPR\//i.test(ua) || /Opera/i.test(ua)) browser = "Opera";
+    else if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) browser = "Chrome";
+    else if (/Firefox\//i.test(ua)) browser = "Firefox";
+    else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+
+    let platform = isMobile ? "Mobile" : "Desktop";
+    if (/Windows/i.test(ua)) platform = "Windows";
+    else if (/Mac OS X|Macintosh/i.test(ua)) platform = "Mac";
+    else if (/Linux/i.test(ua) && !/Android/i.test(ua)) platform = "Linux";
+    else if (/Android/i.test(ua)) platform = "Android";
+    else if (/iPhone|iPad|iPod/i.test(ua)) platform = "iOS";
+
+    return `${platform} · ${browser}`;
+  }
+
   function renderDiscover() {
     const q = state.searchQuery.trim().toLowerCase();
     const tab = state.discoverTab;
 
-    const filtered = CATALOG.filter((item) => {
+    let filtered = CATALOG.filter((item) => {
       if (tab === "trending" && !q && !item.trending) return false;
       if (tab === "bongo" && item.type !== "bongo") return false;
       if (tab === "simulizi" && item.type !== "simulizi") return false;
@@ -713,6 +753,14 @@
       return true;
     });
 
+    if (tab === "new" && !q) {
+      filtered = [...filtered].sort((a, b) => {
+        const timeDiff = parseCreatedAt(b) - parseCreatedAt(a);
+        if (timeDiff !== 0) return timeDiff;
+        return (Number(b.year) || 0) - (Number(a.year) || 0);
+      });
+    }
+
     let html = `
       <div class="search-wrap">
         ${ICONS.search}
@@ -722,6 +770,7 @@
 
       <div class="discover-tabs" role="tablist" aria-label="Discover Categories">
         <button class="discover-tab ${tab === "trending" ? "active" : ""}" data-discover-tab="trending" role="tab" aria-selected="${tab === "trending"}">${esc(t("trending"))}</button>
+        <button class="discover-tab ${tab === "new" ? "active" : ""}" data-discover-tab="new" role="tab" aria-selected="${tab === "new"}">${esc(t("newTab"))}</button>
         <button class="discover-tab ${tab === "bongo" ? "active" : ""}" data-discover-tab="bongo" role="tab" aria-selected="${tab === "bongo"}">${esc(t("bongoMovies"))}</button>
         <button class="discover-tab ${tab === "simulizi" ? "active" : ""}" data-discover-tab="simulizi" role="tab" aria-selected="${tab === "simulizi"}">${esc(t("simulizi"))}</button>
       </div>
@@ -1005,6 +1054,18 @@
         </button>
       </div>
 
+      <div class="rating-row" aria-label="${esc(t("rateTitle"))}">
+        <span class="rating-label">${esc(t("rateTitle"))}</span>
+        <div class="rating-stars" role="group" aria-label="${esc(t("rateHint"))}">
+          ${[1, 2, 3, 4, 5]
+            .map((score) => {
+              const active = Number((state.ratings && state.ratings[item.id]) || 0) >= score;
+              return `<button class="rating-star-btn ${active ? "active" : ""}" type="button" data-rate-score="${score}" aria-pressed="${active}" aria-label="Rate ${score} out of 5">★</button>`;
+            })
+            .join("")}
+        </div>
+      </div>
+
       <p class="detail-synopsis">${esc(item.synopsis)}</p>
 
       ${lowerHtml}
@@ -1047,17 +1108,28 @@
   }
 
   function renderManageAccountSheet(modal) {
+    const currentDevice = getCurrentDeviceLabel();
+    const remoteDevices = Array.isArray(state.devices) && state.devices.length > 0
+      ? state.devices
+      : [{ label: currentDevice, current: true, meta: t("deviceCurrent") }];
+    const activeCount = remoteDevices.length;
+    const activeLabel = activeCount === 1
+      ? (state.prefs.lang === "sw" ? "1 kiko hewani" : "1 active")
+      : (state.prefs.lang === "sw" ? `${activeCount} viko hewani` : `${activeCount} active`);
+
     const devicesHtml = modal.showDevices
       ? `
         <div class="devices-subpanel">
-          <div class="device-item">
-            <span class="device-name">Mobile Browser</span>
-            <span class="device-meta">Active now</span>
-          </div>
-          <div class="device-item">
-            <span class="device-name">1KDesktop · Chrome</span>
-            <span class="device-meta">Dar es Salaam</span>
-          </div>
+          ${remoteDevices
+            .map(
+              (dev) => `
+            <div class="device-item">
+              <span class="device-name">${esc(dev.label || currentDevice)}</span>
+              <span class="device-meta">${esc(dev.current ? t("deviceCurrent") : dev.meta || "")}</span>
+            </div>
+          `
+            )
+            .join("")}
         </div>
       `
       : "";
@@ -1089,7 +1161,7 @@
             <span class="settings-row-label">${esc(t("connectedDevices"))}</span>
           </div>
           <div class="settings-row-right">
-            <span>${esc(t("activeDevices"))}</span>
+            <span>${esc(activeLabel)}</span>
             ${ICONS.chevronRight}
           </div>
         </button>
@@ -1382,6 +1454,19 @@
           renderModal();
         });
       }
+
+      document.querySelectorAll("[data-rate-score]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const score = Number(btn.getAttribute("data-rate-score") || "0");
+          if (score < 1 || score > 5) return;
+          state.ratings = state.ratings && typeof state.ratings === "object" ? state.ratings : {};
+          state.ratings[item.id] = score;
+          saveState();
+          recordEngagementEvent("rate", item.id, null, { score });
+          renderModal();
+          showToast(t("toastRated", { score }));
+        });
+      });
 
       document.querySelectorAll("[data-toggle-ep]").forEach((btn) => {
         btn.addEventListener("click", () => {
