@@ -5,10 +5,13 @@
 (function () {
   const STORAGE_KEY = "onashoo_state_v1";
   const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-  let CATALOG =
-    (typeof window.ONASHOO_GET_CACHED_CATALOG === "function" && window.ONASHOO_GET_CACHED_CATALOG()) ||
-    window.ONASHOO_CATALOG ||
-    [];
+  const CACHED_CATALOG =
+    typeof window.ONASHOO_GET_CACHED_CATALOG === "function" ? window.ONASHOO_GET_CACHED_CATALOG() : null;
+  let CATALOG = Array.isArray(CACHED_CATALOG)
+    ? CACHED_CATALOG
+    : window.ONASHOO_API_BASE
+      ? []
+      : window.ONASHOO_CATALOG || [];
 
   const I18N = {
     en: {
@@ -1337,13 +1340,13 @@
       window
         .ONASHOO_FETCH_LIVE_CATALOG()
         .then((liveCatalog) => {
-          if (Array.isArray(liveCatalog) && liveCatalog.length > 0) {
+          if (Array.isArray(liveCatalog)) {
             CATALOG = liveCatalog;
             renderAll();
           }
         })
         .catch(() => {
-          // Silently keep built-in / cached catalog if sheet is not public yet or offline
+          // Keep cached catalog if offline
         });
     }
   }

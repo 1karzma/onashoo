@@ -504,7 +504,7 @@
       const raw = localStorage.getItem(LIVE_CACHE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+      return Array.isArray(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -519,15 +519,12 @@
     const data = await res.json();
     const rows = Array.isArray(data && data.catalog) ? data.catalog : [];
     const hydrated = rows.map(hydrateCatalogItem);
-    if (hydrated.length > 0) {
-      try {
-        localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(hydrated));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return hydrated;
+    try {
+      localStorage.setItem(LIVE_CACHE_KEY, JSON.stringify(hydrated));
+    } catch {
+      // Ignore storage quota errors
     }
-    return null;
+    return hydrated;
   };
 
   window.ONASHOO_LOG_EVENT = function (payload) {
