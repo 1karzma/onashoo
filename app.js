@@ -774,18 +774,26 @@
 
     let metaLine = "";
     let playLabel = t("playMovie");
-    let playUrl = item.playUrl;
+    let playUrl = item.playUrl || "";
     let watchedState = false;
+    let targetEp = null;
 
     if (isSimulizi) {
-      const seasonCount = item.seasons.length;
+      const seasons = Array.isArray(item.seasons) ? item.seasons : [];
+      const seasonCount = seasons.length;
       const seasonWord = seasonCount === 1 ? "Season" : "Seasons";
       metaLine = `${item.year} · ${item.genre.split("·")[0].trim()} · ${seasonCount} ${seasonWord}`;
       const prog = getSimuliziProgress(item);
       watchedState = prog.complete;
-      const targetEp = prog.nextEp || item.seasons[0].episodes[0];
-      playLabel = `${t("play")} S${targetEp.season} · ${targetEp.code}`;
-      playUrl = targetEp.playUrl;
+      const firstSeason = seasons[0];
+      targetEp = prog.nextEp || (firstSeason && firstSeason.episodes && firstSeason.episodes[0]) || null;
+      if (targetEp) {
+        playLabel = `${t("play")} S${targetEp.season} · ${targetEp.code}`;
+        playUrl = targetEp.playUrl || "";
+      } else {
+        playLabel = t("play");
+        playUrl = "";
+      }
     } else {
       metaLine = `${item.year} · ${item.genre.split("·")[0].trim()} · ${item.runtime}`;
       watchedState = isMovieWatched(item.id);
@@ -793,74 +801,91 @@
 
     let lowerHtml = "";
     if (isSimulizi) {
-      const activeSeason = modal.season || (getSimuliziProgress(item).nextEp ? getSimuliziProgress(item).nextEp.season : 1);
-      modal.season = activeSeason;
-      const seasonObj = item.seasons.find((s) => s.season === activeSeason) || item.seasons[0];
-      const watchedSet = getWatchedEpSet(item.id);
-      const seasonAllDone = seasonObj.episodes.every((e) => watchedSet.has(e.id));
-
-      const seasonOptions = item.seasons
-        .map(
-          (s) =>
-            `<option value="${s.season}" ${s.season === activeSeason ? "selected" : ""}>${esc(t("season"))} ${s.season}</option>`
-        )
-        .join("");
-
-      let catchUpHtml = "";
-      if (modal.catchUp && modal.catchUp.season === activeSeason) {
-        const cu = modal.catchUp;
-        catchUpHtml = `
-          <div class="catchup-bar">
-            <span class="catchup-text">${esc(t("catchUpPrompt", { range: cu.rangeLabel }))}</span>
-            <div class="catchup-actions">
-              <button class="catchup-btn primary" type="button" id="btn-catchup-yes">${esc(t("yesCatchUp"))}</button>
-              <button class="catchup-btn" type="button" id="btn-catchup-no">${esc(t("justEp", { code: cu.epCode }))}</button>
+      const seasons = Array.isArray(item.seasons) ? item.seasons : [];
+      if (seasons.length === 0) {
+        lowerHtml = `
+          <div class="episodes-header">
+            <div class="section-label" style="margin:0;">${esc(t("episodes"))}</div>
+          </div>
+          <div class="grouped-list">
+            <div class="episode-row">
+              <div class="episode-info">
+                <div class="episode-title" style="color:var(--text-secondary);">No episodes added yet.</div>
+              </div>
             </div>
           </div>
         `;
-      }
+      } else {
+        const activeSeason = modal.season || (getSimuliziProgress(item).nextEp ? getSimuliziProgress(item).nextEp.season : seasons[0].season);
+        modal.season = activeSeason;
+        const seasonObj = seasons.find((s) => s.season === activeSeason) || seasons[0];
+        const seasonEps = Array.isArray(seasonObj.episodes) ? seasonObj.episodes : [];
+        const watchedSet = getWatchedEpSet(item.id);
+        const seasonAllDone = seasonEps.length > 0 && seasonEps.every((e) => watchedSet.has(e.id));
 
-      const epsHtml = seasonObj.episodes
-        .map((ep) => {
-          const isChecked = watchedSet.has(ep.id);
-          return `
-            <div class="episode-row">
-              <div class="episode-info">
-                <div class="episode-title">${esc(ep.code)} · ${esc(ep.title)}</div>
-                <div class="episode-dur">${esc(ep.duration)}</div>
-              </div>
-              <div class="episode-actions">
-                <a class="ep-btn" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(ep.code)}">
-                  ${ICONS.play}
-                </a>
-                <button class="ep-btn checkbox ${isChecked ? "checked" : ""}" type="button" data-toggle-ep="${esc(ep.id)}" aria-pressed="${isChecked}" aria-label="${esc(ep.code)}">
-                  ${ICONS.check}
-                </button>
+        const seasonOptions = seasons
+          .map(
+            (s) =>
+              `<option value="${s.season}" ${s.season === seasonObj.season ? "selected" : ""}>${esc(t("season"))} ${s.season}</option>`
+          )
+          .join("");
+
+        let catchUpHtml = "";
+        if (modal.catchUp && modal.catchUp.season === seasonObj.season) {
+          const cu = modal.catchUp;
+          catchUpHtml = `
+            <div class="catchup-bar">
+              <span class="catchup-text">${esc(t("catchUpPrompt", { range: cu.rangeLabel }))}</span>
+              <div class="catchup-actions">
+                <button class="catchup-btn primary" type="button" id="btn-catchup-yes">${esc(t("yesCatchUp"))}</button>
+                <button class="catchup-btn" type="button" id="btn-catchup-no">${esc(t("justEp", { code: cu.epCode }))}</button>
               </div>
             </div>
           `;
-        })
-        .join("");
+        }
 
-      lowerHtml = `
-        <div class="episodes-header">
-          <div class="section-label" style="margin:0;">${esc(t("episodes"))}</div>
-          <div class="episodes-controls">
-            <button class="season-check-btn ${seasonAllDone ? "done" : ""}" type="button" id="btn-mark-season" data-season="${activeSeason}">
-              ${ICONS.check}
-              <span>${esc(seasonAllDone ? t("seasonDone") : t("markSeason"))}</span>
-            </button>
-            <div class="season-select-wrap">
-              <select class="season-select" id="season-select" aria-label="${esc(t("season"))}">
-                ${seasonOptions}
-              </select>
-              ${ICONS.chevronDown}
+        const epsHtml = seasonEps
+          .map((ep) => {
+            const isChecked = watchedSet.has(ep.id);
+            return `
+              <div class="episode-row">
+                <div class="episode-info">
+                  <div class="episode-title">${esc(ep.code)} · ${esc(ep.title)}</div>
+                  <div class="episode-dur">${esc(ep.duration)}</div>
+                </div>
+                <div class="episode-actions">
+                  <a class="ep-btn" href="${esc(ep.playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}" data-play-season="${ep.season}" data-play-ep="${ep.number}" aria-label="${esc(t("play"))} ${esc(ep.code)}">
+                    ${ICONS.play}
+                  </a>
+                  <button class="ep-btn checkbox ${isChecked ? "checked" : ""}" type="button" data-toggle-ep="${esc(ep.id)}" aria-pressed="${isChecked}" aria-label="${esc(ep.code)}">
+                    ${ICONS.check}
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+        lowerHtml = `
+          <div class="episodes-header">
+            <div class="section-label" style="margin:0;">${esc(t("episodes"))}</div>
+            <div class="episodes-controls">
+              <button class="season-check-btn ${seasonAllDone ? "done" : ""}" type="button" id="btn-mark-season" data-season="${seasonObj.season}">
+                ${ICONS.check}
+                <span>${esc(seasonAllDone ? t("seasonDone") : t("markSeason"))}</span>
+              </button>
+              <div class="season-select-wrap">
+                <select class="season-select" id="season-select" aria-label="${esc(t("season"))}">
+                  ${seasonOptions}
+                </select>
+                ${ICONS.chevronDown}
+              </div>
             </div>
           </div>
-        </div>
-        ${catchUpHtml}
-        <div class="grouped-list">${epsHtml}</div>
-      `;
+          ${catchUpHtml}
+          <div class="grouped-list">${epsHtml}</div>
+        `;
+      }
     } else {
       // Bongo Movie: Creator & Audio details card (no Episodes)
       lowerHtml = `
@@ -896,11 +921,12 @@
         </button>
       </div>
 
+      ${playUrl ? `
       <a class="play-cta" href="${esc(playUrl)}" target="_blank" rel="noopener noreferrer" data-play-title="${esc(item.id)}"${isSimulizi && targetEp ? ` data-play-season="${targetEp.season}" data-play-ep="${targetEp.number}"` : ""}>
         <span style="display:inline-flex;width:14px;height:14px;">${ICONS.play}</span>
         <span>${esc(playLabel)}</span>
         ${ICONS.extArrow}
-      </a>
+      </a>` : ""}
 
       <div class="detail-actions-row">
         <button class="action-btn ${tracked ? "active" : ""}" type="button" id="btn-detail-track">
@@ -1101,8 +1127,13 @@
     if (!item) return;
     let initialSeason = 1;
     if (item.type === "simulizi") {
+      const seasons = Array.isArray(item.seasons) ? item.seasons : [];
       const prog = getSimuliziProgress(item);
-      initialSeason = prog.nextEp ? prog.nextEp.season : item.seasons[item.seasons.length - 1].season;
+      initialSeason = prog.nextEp
+        ? prog.nextEp.season
+        : seasons.length > 0
+          ? seasons[seasons.length - 1].season
+          : 1;
     }
     activeModal = { type: "title", id, season: initialSeason, catchUp: null };
     renderModal();
