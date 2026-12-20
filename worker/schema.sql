@@ -111,6 +111,14 @@ CREATE TABLE IF NOT EXISTS ignored_videos (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS trending_cache (
+  cache_key TEXT PRIMARY KEY,
+  niche TEXT NOT NULL,
+  days INTEGER NOT NULL,
+  items_json TEXT NOT NULL DEFAULT '[]',
+  fetched_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_titles_status ON titles(status);
 CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title_id, season, episode_number);
 CREATE INDEX IF NOT EXISTS idx_events_date_type ON watch_events(event_date, event_type);

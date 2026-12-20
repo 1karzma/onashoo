@@ -2548,6 +2548,232 @@ async function handleAdminDiscoverShows(request, env) {
   return json(summary, summary.ok ? 200 : 500, request, env);
 }
 
+/* ==========================================================================
+   Trending Niche Videos & New Creator Discovery (Manual Refresh + D1 Cache)
+   ========================================================================== */
+
+function normalizeChannelUrlKey(rawUrl) {
+  const s = String(rawUrl || "").trim().toLowerCase();
+  if (!s) return "";
+  try {
+    const u = new URL(s.startsWith("http") ? s : "https://" + s);
+    return u.pathname.replace(/\/+$/, "").toLowerCase();
+  } catch {
+    return s.replace(/\/+$/, "");
+  }
+}
+
+async function annotateTrendingWithSavedCreators(env, items) {
+  const creatorsRes = await env.DB.prepare(
+    "SELECT id, name, channel_url, uploads_playlist_id FROM creators"
+  ).all();
+  const creators = creatorsRes.results || [];
+
+  const savedPlaylists = new Set();
+  const savedUrlKeys = new Set();
+  const savedNames = new Set();
+
+  for (const c of creators) {
+    if (c.uploads_playlist_id) savedPlaylists.add(String(c.uploads_playlist_id).trim());
+    const urlKey = normalizeChannelUrlKey(c.channel_url);
+    if (urlKey) savedUrlKeys.add(urlKey);
+    const n = String(c.name || "").trim().toLowerCase();
+    if (n) savedNames.add(n);
+  }
+
+  return (items || []).map((item) => {
+    const urlKey = normalizeChannelUrlKey(item.channelUrl);
+    const chIdKey = item.channelId ? `/channel/${String(item.channelId).toLowerCase()}` : "";
+    const chName = String(item.channelTitle || "").trim().toLowerCase();
+    const isSavedCreator = Boolean(
+      (item.uploadsPlaylistId && savedPlaylists.has(String(item.uploadsPlaylistId).trim())) ||
+      (urlKey && savedUrlKeys.has(urlKey)) ||
+      (chIdKey && savedUrlKeys.has(chIdKey)) ||
+      (chName && savedNames.has(chName))
+    );
+    return { ...item, isSavedCreator };
+  });
+}
+
+async function handleAdminGetTrending(request, env, url) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const niche = url.searchParams.get("niche") === "bongo" ? "bongo" : "simulizi";
+  const days = Number(url.searchParams.get("days")) === 30 ? 30 : 7;
+  const cacheKey = `${niche}:${days}`;
+
+  const row = await env.DB.prepare(
+    "SELECT items_json, fetched_at FROM trending_cache WHERE cache_key = ?"
+  ).bind(cacheKey).first();
+
+  if (!row) {
+    return json({ ok: true, niche, days, fetchedAt: null, items: [] }, 200, request, env);
+  }
+
+  let parsed = [];
+  try {
+    parsed = JSON.parse(row.items_json || "[]");
+    if (!Array.isArray(parsed)) parsed = [];
+  } catch {
+    parsed = [];
+  }
+
+  const annotated = await annotateTrendingWithSavedCreators(env, parsed);
+  return json(
+    { ok: true, niche, days, fetchedAt: row.fetched_at || null, items: annotated },
+    200,
+    request,
+    env
+  );
+}
+
+async function handleAdminRefreshTrending(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+  if (!apiKey) {
+    return json(
+      { ok: false, error: "YOUTUBE_API_KEY secret is not configured on the Worker." },
+      500,
+      request,
+      env
+    );
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const niche = body.niche === "bongo" ? "bongo" : "simulizi";
+  const days = Number(body.days) === 30 ? 30 : 7;
+  const cacheKey = `${niche}:${days}`;
+
+  const publishedAfter = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const searchParams =
+    niche === "bongo"
+      ? {
+          part: "snippet",
+          type: "video",
+          q: "bongo movie | swahili movie full",
+          videoDuration: "long",
+          order: "viewCount",
+          regionCode: "TZ",
+          relevanceLanguage: "sw",
+          publishedAfter,
+          maxResults: 50
+        }
+      : {
+          part: "snippet",
+          type: "video",
+          q: "simulizi mpya | simulizi sehemu",
+          order: "viewCount",
+          regionCode: "TZ",
+          relevanceLanguage: "sw",
+          publishedAfter,
+          maxResults: 50
+        };
+
+  const searchRes = await ytApiFetch("search", searchParams, apiKey);
+  const videoIds = [];
+  const seenIds = new Set();
+  for (const it of searchRes.items || []) {
+    const vid = it.id?.videoId;
+    if (vid && !seenIds.has(vid)) {
+      seenIds.add(vid);
+      videoIds.push(vid);
+    }
+  }
+
+  let items = [];
+  if (videoIds.length > 0) {
+    const details = await fetchVideoDetailsBatch(videoIds, apiKey);
+    const minDurationSec = niche === "bongo" ? MIN_DISCOVER_MOVIE_SECONDS : 180;
+
+    const filtered = details.filter((v) => {
+      if (isLikelyNonEpisode(v, true)) return false;
+      if (v.durationSeconds > 0 && v.durationSeconds < minDurationSec) return false;
+      return true;
+    });
+
+    const uniqueChannelIds = Array.from(
+      new Set(filtered.map((v) => v.channelId).filter(Boolean))
+    );
+    const channelMap = new Map();
+
+    for (let i = 0; i < uniqueChannelIds.length; i += 50) {
+      const chunk = uniqueChannelIds.slice(i, i + 50);
+      const chRes = await ytApiFetch(
+        "channels",
+        { part: "snippet,statistics,contentDetails", id: chunk.join(",") },
+        apiKey
+      );
+      for (const ch of chRes.items || []) {
+        const customUrl = String(ch.snippet?.customUrl || "").trim();
+        const channelUrl = customUrl
+          ? `https://www.youtube.com/${customUrl.startsWith("@") ? customUrl : "@" + customUrl.replace(/^\/+/, "")}`
+          : `https://www.youtube.com/channel/${ch.id}`;
+        channelMap.set(ch.id, {
+          channelUrl,
+          subscriberCount: Number(ch.statistics?.subscriberCount) || 0,
+          uploadsPlaylistId: ch.contentDetails?.relatedPlaylists?.uploads || ""
+        });
+      }
+    }
+
+    const nowMs = Date.now();
+    items = filtered
+      .map((v) => {
+        const ch = channelMap.get(v.channelId) || {
+          channelUrl: v.channelId ? `https://www.youtube.com/channel/${v.channelId}` : "",
+          subscriberCount: 0,
+          uploadsPlaylistId: ""
+        };
+        const pubMs = Date.parse(v.publishedAt || "");
+        const ageDays = Number.isNaN(pubMs) ? 1 : Math.max(1, (nowMs - pubMs) / (24 * 60 * 60 * 1000));
+        const viewsPerDay = Math.round((v.viewCount || 0) / ageDays);
+        const suggestedTitle = extractBaseShowTitle(v.title) || v.title;
+
+        return {
+          videoId: v.videoId,
+          title: v.title,
+          suggestedTitle,
+          playUrl: v.playUrl,
+          thumbnail: v.thumbnail,
+          duration: v.duration,
+          durationSeconds: v.durationSeconds,
+          viewCount: v.viewCount || 0,
+          viewsPerDay,
+          publishedAt: v.publishedAt || "",
+          channelId: v.channelId || "",
+          channelTitle: v.channelTitle || "",
+          channelUrl: ch.channelUrl,
+          subscriberCount: ch.subscriberCount,
+          uploadsPlaylistId: ch.uploadsPlaylistId
+        };
+      })
+      .sort((a, b) => b.viewCount - a.viewCount)
+      .slice(0, 35);
+  }
+
+  const fetchedAt = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO trending_cache (cache_key, niche, days, items_json, fetched_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       items_json = excluded.items_json,
+       fetched_at = excluded.fetched_at`
+  ).bind(cacheKey, niche, days, JSON.stringify(items), fetchedAt).run();
+
+  const annotated = await annotateTrendingWithSavedCreators(env, items);
+  return json(
+    { ok: true, niche, days, fetchedAt, items: annotated },
+    200,
+    request,
+    env
+  );
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -2645,6 +2871,12 @@ export default {
       }
       if (request.method === "POST" && path === "/api/admin/discover-shows") {
         return await handleAdminDiscoverShows(request, env);
+      }
+      if (request.method === "GET" && path === "/api/admin/trending") {
+        return await handleAdminGetTrending(request, env, url);
+      }
+      if (request.method === "POST" && path === "/api/admin/trending/refresh") {
+        return await handleAdminRefreshTrending(request, env);
       }
       if (request.method === "POST" && path === "/api/admin/upload-poster") {
         return await handleAdminUploadPoster(request, env);

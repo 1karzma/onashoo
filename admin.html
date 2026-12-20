@@ -401,8 +401,9 @@
         <div class="brand-badge"><span class="brand-dot"></span> Onashoo Admin</div>
         <nav class="nav-tabs">
           <button class="nav-tab active" data-tab="analytics">Analytics</button>
-          <button class="nav-tab" data-tab="content">Content Manager</button>
+          <button class="nav-tab" data-tab="content">Contents</button>
           <button class="nav-tab" data-tab="creators">Creators</button>
+          <button class="nav-tab" data-tab="trending">Trending</button>
           <button class="nav-tab" data-tab="users">Users</button>
         </nav>
       </div>
@@ -605,6 +606,53 @@
                 </tr>
               </thead>
               <tbody id="creators-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TRENDING TAB -->
+      <section id="tab-trending" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Trending on YouTube (<span id="trending-count">0</span>)</div>
+              <div class="card-sub" id="trending-sub">Cached in D1 · Click Refresh Trending to fetch latest Simulizi &amp; Bongo Movie breakouts</div>
+            </div>
+            <div class="toolbar">
+              <select id="trending-niche" class="select">
+                <option value="simulizi">Simulizi</option>
+                <option value="bongo">Bongo Movies (35m+)</option>
+              </select>
+              <select id="trending-days" class="select">
+                <option value="7">Last 7 Days</option>
+                <option value="30">Last 30 Days</option>
+              </select>
+              <select id="trending-sort" class="select">
+                <option value="views">Sort: Most Views</option>
+                <option value="velocity">Sort: Views / Day</option>
+                <option value="smallest">Sort: Rising / Smallest Channels</option>
+              </select>
+              <label style="display:flex; align-items:center; gap:6px; font-size:0.84rem; color:var(--muted); cursor:pointer; white-space:nowrap;">
+                <input id="trending-new-only" type="checkbox" />
+                <span>New Creators Only</span>
+              </label>
+              <button id="trending-refresh-btn" class="btn btn-primary">↻ Refresh Trending</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Video</th>
+                  <th>Channel / Creator</th>
+                  <th class="num">Views</th>
+                  <th class="num">Views / Day</th>
+                  <th>Published</th>
+                  <th class="num">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="trending-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -1549,7 +1597,9 @@
           $("tab-analytics").classList.toggle("hidden", tab !== "analytics");
           $("tab-content").classList.toggle("hidden", tab !== "content");
           $("tab-creators").classList.toggle("hidden", tab !== "creators");
+          $("tab-trending").classList.toggle("hidden", tab !== "trending");
           $("tab-users").classList.toggle("hidden", tab !== "users");
+          if (tab === "trending") loadTrendingCache();
         });
       });
 
@@ -1610,6 +1660,192 @@
       $("close-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("cancel-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("close-ep-modal").addEventListener("click", () => $("ep-modal").classList.add("hidden"));
+
+      // Trending Niche Tab (Manual Refresh + D1 Cache)
+      let trendingData = [];
+      let trendingFetchedAt = null;
+
+      function formatTrendingTime(iso) {
+        if (!iso) return "Not fetched yet";
+        const d = new Date(iso.includes("T") ? iso : iso.replace(" ", "T") + "Z");
+        if (Number.isNaN(d.getTime())) return String(iso);
+        return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      }
+
+      function renderTrending() {
+        const tbody = $("trending-tbody");
+        if (!tbody) return;
+        const niche = $("trending-niche").value;
+        const days = Number($("trending-days").value) || 7;
+        const sortBy = $("trending-sort").value;
+        const newOnly = $("trending-new-only").checked;
+
+        $("trending-sub").textContent = trendingFetchedAt
+          ? `Last updated: ${formatTrendingTime(trendingFetchedAt)} · Cached in D1 (0 YouTube quota until you click Refresh)`
+          : `No cached results for ${niche === "bongo" ? "Bongo Movies" : "Simulizi"} (${days}d) yet — click "Refresh Trending" to fetch`;
+
+        let list = [...trendingData];
+        if (newOnly) list = list.filter((it) => !it.isSavedCreator);
+
+        if (sortBy === "velocity") {
+          list.sort((a, b) => (b.viewsPerDay || 0) - (a.viewsPerDay || 0));
+        } else if (sortBy === "smallest") {
+          list.sort((a, b) => {
+            const sa = a.subscriberCount > 0 ? a.subscriberCount : Number.MAX_SAFE_INTEGER;
+            const sb = b.subscriberCount > 0 ? b.subscriberCount : Number.MAX_SAFE_INTEGER;
+            if (sa !== sb) return sa - sb;
+            return (b.viewCount || 0) - (a.viewCount || 0);
+          });
+        } else {
+          list.sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0));
+        }
+
+        $("trending-count").textContent = list.length;
+
+        if (list.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="6" class="empty">${
+            trendingData.length === 0
+              ? 'No cached trending videos yet. Click "↻ Refresh Trending" to scan YouTube.'
+              : "No matching trending videos (try unchecking New Creators Only)."
+          }</td></tr>`;
+          return;
+        }
+
+        tbody.innerHTML = list
+          .map((v) => {
+            const subsLabel = v.subscriberCount > 0 ? `${formatCompactViews(v.subscriberCount)} subs` : "Subs hidden";
+            return `
+            <tr>
+              <td style="min-width:260px; max-width:360px;">
+                <div style="display:flex; gap:10px; align-items:center;">
+                  ${v.thumbnail ? `<img src="${esc(v.thumbnail)}" alt="" style="width:72px; height:42px; object-fit:cover; border-radius:6px; flex-shrink:0; background:var(--bg);" />` : ""}
+                  <div style="min-width:0;">
+                    <div style="font-weight:600; font-size:0.86rem; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${esc(v.title)}</div>
+                    <div style="font-size:0.75rem; color:var(--muted); margin-top:2px;">${esc(v.duration || "—")}</div>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <a href="${esc(v.channelUrl || v.playUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--text); font-weight:600; text-decoration:none;">
+                    ${esc(v.channelTitle || "Unknown")} ↗
+                  </a>
+                  ${v.isSavedCreator
+                    ? `<span class="pill pill-published" style="font-size:0.68rem; padding:1px 6px;">Saved</span>`
+                    : `<span class="pill pill-simulizi" style="font-size:0.68rem; padding:1px 6px;">New Creator</span>`}
+                </div>
+                <div style="font-size:0.75rem; color:var(--muted); margin-top:2px;">${esc(subsLabel)}</div>
+              </td>
+              <td class="num"><strong>${formatCompactViews(v.viewCount)}</strong></td>
+              <td class="num" style="color:var(--muted);">${formatCompactViews(v.viewsPerDay)}/d</td>
+              <td style="white-space:nowrap; color:var(--muted); font-size:0.82rem;">${formatDateShort(v.publishedAt)}</td>
+              <td class="num" style="white-space:nowrap;">
+                ${!v.isSavedCreator ? `<button class="btn btn-primary btn-sm" data-save-trending-creator="${esc(v.videoId)}">+ Save Creator</button>` : ""}
+                <button class="btn btn-ghost btn-sm" data-import-trending="${esc(v.videoId)}">▶ Import</button>
+                <a class="btn btn-ghost btn-sm" href="${esc(v.playUrl)}" target="_blank" rel="noopener noreferrer">Watch ↗</a>
+              </td>
+            </tr>`;
+          })
+          .join("");
+      }
+
+      async function loadTrendingCache() {
+        const niche = $("trending-niche").value;
+        const days = Number($("trending-days").value) || 7;
+        try {
+          const res = await apiFetch(
+            `/api/admin/trending?niche=${encodeURIComponent(niche)}&days=${encodeURIComponent(days)}`
+          );
+          trendingData = res.items || [];
+          trendingFetchedAt = res.fetchedAt || null;
+          renderTrending();
+        } catch (err) {
+          showToast("Could not load trending cache: " + err.message);
+        }
+      }
+
+      $("trending-niche").addEventListener("change", loadTrendingCache);
+      $("trending-days").addEventListener("change", loadTrendingCache);
+      $("trending-sort").addEventListener("change", renderTrending);
+      $("trending-new-only").addEventListener("change", renderTrending);
+
+      $("trending-refresh-btn").addEventListener("click", async () => {
+        const btn = $("trending-refresh-btn");
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Fetching...";
+        try {
+          const niche = $("trending-niche").value;
+          const days = Number($("trending-days").value) || 7;
+          const res = await apiFetch("/api/admin/trending/refresh", {
+            method: "POST",
+            body: JSON.stringify({ niche, days })
+          });
+          trendingData = res.items || [];
+          trendingFetchedAt = res.fetchedAt || null;
+          renderTrending();
+          showToast(`Loaded ${trendingData.length} trending ${niche === "bongo" ? "Bongo Movies" : "Simulizi"} videos`);
+        } catch (err) {
+          showToast("Trending refresh failed: " + err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+
+      $("trending-tbody").addEventListener("click", async (e) => {
+        const saveBtn = e.target.closest("[data-save-trending-creator]");
+        if (saveBtn) {
+          const vid = saveBtn.dataset.saveTrendingCreator;
+          const item = trendingData.find((x) => x.videoId === vid);
+          if (!item) return;
+          const orig = saveBtn.textContent;
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Saving...";
+          try {
+            const niche = $("trending-niche").value;
+            await apiFetch("/api/admin/creators", {
+              method: "POST",
+              body: JSON.stringify({
+                name: item.channelTitle,
+                channel_url: item.channelUrl,
+                auto_discover: true,
+                discover_format: "both",
+                min_movie_views: 100000,
+                notes: `Found via Trending (${niche === "bongo" ? "Bongo Movies" : "Simulizi"})`
+              })
+            });
+            trendingData = trendingData.map((x) =>
+              x.channelId === item.channelId ? { ...x, isSavedCreator: true } : x
+            );
+            renderTrending();
+            await loadAll();
+            showToast(`Saved creator "${item.channelTitle}"`);
+          } catch (err) {
+            showToast("Save creator failed: " + err.message);
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = orig;
+          }
+          return;
+        }
+
+        const importBtn = e.target.closest("[data-import-trending]");
+        if (importBtn) {
+          const vid = importBtn.dataset.importTrending;
+          const item = trendingData.find((x) => x.videoId === vid);
+          if (!item) return;
+          const niche = $("trending-niche").value;
+          openYtImportForCreator(null);
+          $("yt-url").value = niche === "bongo" ? item.playUrl : (item.channelUrl || item.playUrl);
+          $("yt-creator").value = item.channelTitle || "";
+          $("yt-title").value = item.suggestedTitle || item.title || "";
+          $("yt-format").value = niche === "bongo" ? "bongo" : "simulizi";
+          $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
+          $("yt-save-creator").checked = !item.isSavedCreator;
+          $("yt-title").focus();
+        }
+      });
 
       // Creators Tab Events
       $("creators-search").addEventListener("input", renderCreators);
