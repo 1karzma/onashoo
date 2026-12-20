@@ -837,6 +837,56 @@ async function handleAdminUpsertTitle(request, env) {
   return json({ ok: true, id, source_playlist_id: sourcePlaylistId, source_kind: sourceKind }, 200, request, env);
 }
 
+async function handleAdminListCreators(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  const res = await env.DB.prepare(
+    `SELECT c.id, c.name, c.channel_url, c.notes, c.created_at, c.updated_at,
+            (SELECT COUNT(*) FROM titles t WHERE LOWER(TRIM(t.creator)) = LOWER(TRIM(c.name))) AS titles_count
+     FROM creators c
+     ORDER BY LOWER(c.name) ASC`
+  ).all();
+  return json({ ok: true, creators: res.results || [] }, 200, request, env);
+}
+
+async function handleAdminUpsertCreator(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let b;
+  try {
+    b = await request.json();
+  } catch {
+    return json({ ok: false, error: "Invalid JSON" }, 400, request, env);
+  }
+
+  const id = b.id ? Number(b.id) : null;
+  const name = String(b.name || "").trim();
+  const channelUrl = String(b.channel_url || "").trim();
+  const notes = String(b.notes || "").trim();
+
+  if (!name || !channelUrl) {
+    return json({ ok: false, error: "name and channel_url are required" }, 400, request, env);
+  }
+
+  if (id) {
+    await env.DB.prepare(
+      `UPDATE creators
+       SET name = ?, channel_url = ?, notes = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).bind(name, channelUrl, notes, id).run();
+    return json({ ok: true, id }, 200, request, env);
+  }
+
+  const res = await env.DB.prepare(
+    `INSERT INTO creators (name, channel_url, notes, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(name) DO UPDATE SET
+       channel_url = excluded.channel_url,
+       notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE creators.notes END,
+       updated_at = datetime('now')`
+  ).bind(name, channelUrl, notes).run();
+
+  return json({ ok: true, id: res.meta?.last_row_id || null }, 200, request, env);
+}
+
 async function handleAdminListEpisodes(request, env, url) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
   const titleId = (url.searchParams.get("title_id") || "").trim();
@@ -1638,6 +1688,18 @@ async function handleAdminImportYoutube(request, env) {
     );
   }
 
+  if (b.save_creator && creator && channelUrl) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO creators (name, channel_url, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(name) DO UPDATE SET
+           channel_url = excluded.channel_url,
+           updated_at = datetime('now')`
+      ).bind(creator, channelUrl)
+    );
+  }
+
   await env.DB.batch(statements);
 
   return json(
@@ -1960,6 +2022,18 @@ export default {
         if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
         const id = decodeURIComponent(path.slice("/api/admin/titles/".length));
         await env.DB.prepare("DELETE FROM titles WHERE id = ?").bind(id).run();
+        return json({ ok: true, deleted: id }, 200, request, env);
+      }
+      if (request.method === "GET" && path === "/api/admin/creators") {
+        return await handleAdminListCreators(request, env);
+      }
+      if (request.method === "POST" && path === "/api/admin/creators") {
+        return await handleAdminUpsertCreator(request, env);
+      }
+      if (request.method === "DELETE" && path.startsWith("/api/admin/creators/")) {
+        if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+        const id = Number(path.slice("/api/admin/creators/".length));
+        await env.DB.prepare("DELETE FROM creators WHERE id = ?").bind(id).run();
         return json({ ok: true, deleted: id }, 200, request, env);
       }
       if (request.method === "GET" && path === "/api/admin/episodes") {

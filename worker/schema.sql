@@ -90,8 +90,18 @@ CREATE TABLE IF NOT EXISTS user_ratings (
   FOREIGN KEY (title_id) REFERENCES titles(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS creators (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  channel_url TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_titles_status ON titles(status);
 CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title_id, season, episode_number);
 CREATE INDEX IF NOT EXISTS idx_events_date_type ON watch_events(event_date, event_type);
 CREATE INDEX IF NOT EXISTS idx_events_title ON watch_events(title_id, event_type);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_creators_name ON creators(name);
