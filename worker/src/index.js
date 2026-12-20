@@ -1920,13 +1920,31 @@ async function syncSimuliziEpisodes(env, opts = {}) {
         const keyword = String(show.sync_keyword || "").trim() || show.title;
         const defaultSeason = Math.max(1, Number(show.sync_season) || 1);
 
+        // If this show is missing Episode 1 of its earliest season, scan deeper uploads to backfill earlier episodes
+        const earliestSeason = existingEps.length > 0
+          ? Math.min(...existingEps.map((e) => Number(e.season) || 1))
+          : defaultSeason;
+        const hasEpisodeOne = existingEps.some(
+          (e) => (Number(e.season) || 1) === earliestSeason && Number(e.episode_number) === 1
+        );
+        let sourceFeed = feedItems;
+        if (existingEps.length > 0 && !hasEpisodeOne) {
+          try {
+            sourceFeed = await fetchPlaylistVideoIds(playlistId, apiKey, 6);
+          } catch {
+            sourceFeed = feedItems;
+          }
+        }
+
         const candidateIds = [];
-        for (const item of feedItems) {
-          if (!item.videoId || existingVideoIds.has(item.videoId)) continue;
+        const candidateSet = new Set();
+        for (const item of sourceFeed) {
+          if (!item.videoId || existingVideoIds.has(item.videoId) || candidateSet.has(item.videoId)) continue;
           if (isChannelFeed || show.sync_keyword) {
             if (!videoMatchesTitle(item.title, keyword)) continue;
           }
           candidateIds.push(item.videoId);
+          candidateSet.add(item.videoId);
         }
 
         if (candidateIds.length === 0) {
@@ -2219,9 +2237,13 @@ async function discoverCreatorShows(env, opts = {}) {
 
       let creatorSimulizi = 0;
       let creatorMovies = 0;
+      let deepFeedItems = null;
 
       // 1) Create draft Simulizi for genuinely new series (or revive auto_sync if a new season drops)
       for (const [, group] of simuliziGroups.entries()) {
+        const freshVideos = group.videos.filter((v) => !knownVideoIds.has(v.videoId));
+        if (freshVideos.length === 0) continue;
+
         const showTitle = group.baseTitle;
         const slugId = slugifyTitle(showTitle);
         if (!slugId) continue;
@@ -2236,7 +2258,7 @@ async function discoverCreatorShows(env, opts = {}) {
           // If auto_sync was previously stopped (e.g. after Season 1 finale) and Season 2+ appears, revive it
           if (Number(existingMatch.auto_sync) === 0) {
             const prevMaxSeason = maxSeasonByTitleId.get(existingMatch.id) || 1;
-            const nextSeasonEps = group.videos.filter((v) => (Number(v.season) || 1) > prevMaxSeason);
+            const nextSeasonEps = freshVideos.filter((v) => (Number(v.season) || 1) > prevMaxSeason);
             if (nextSeasonEps.length > 0) {
               nextSeasonEps.sort((a, b) => {
                 if (a.season !== b.season) return a.season - b.season;
@@ -2290,7 +2312,72 @@ async function discoverCreatorShows(env, opts = {}) {
         }
         if (existingSlugs.has(slugId)) continue;
 
-        const eps = [...group.videos];
+        let eps = [...freshVideos];
+
+        // If discovered mid-season (missing Episode 1), backfill earlier episodes from deeper uploads + channel search
+        const minSeasonFound = Math.min(...eps.map((e) => e.season || 1));
+        const hasEp1 = eps.some((e) => (e.season || 1) === minSeasonFound && e.parsedEpNum === 1);
+        if (!hasEp1) {
+          if (deepFeedItems === null) {
+            try {
+              deepFeedItems = await fetchPlaylistVideoIds(uploadsPlaylistId, apiKey, 6);
+            } catch {
+              deepFeedItems = feedItems;
+            }
+          }
+
+          const existingInGroup = new Set(eps.map((e) => e.videoId));
+          const backfillIds = [];
+          const backfillSet = new Set();
+
+          for (const item of deepFeedItems) {
+            if (!item.videoId || existingInGroup.has(item.videoId) || knownVideoIds.has(item.videoId) || backfillSet.has(item.videoId)) {
+              continue;
+            }
+            if (videoMatchesTitle(item.title, showTitle)) {
+              backfillIds.push(item.videoId);
+              backfillSet.add(item.videoId);
+            }
+          }
+
+          const foundEp1InUploads = deepFeedItems.some(
+            (it) => videoMatchesTitle(it.title, showTitle) && parseEpisodeNumbers(it.title, 1).epNum === 1
+          );
+          const channelId = eps.find((e) => e.channelId)?.channelId || "";
+          if (!foundEp1InUploads && channelId) {
+            try {
+              const searchRes = await ytApiFetch(
+                "search",
+                { part: "snippet", channelId, type: "video", q: showTitle, maxResults: 50 },
+                apiKey
+              );
+              for (const it of searchRes.items || []) {
+                const vid = it.id?.videoId;
+                const vTitle = it.snippet?.title || "";
+                if (!vid || existingInGroup.has(vid) || knownVideoIds.has(vid) || backfillSet.has(vid)) continue;
+                if (videoMatchesTitle(vTitle, showTitle)) {
+                  backfillIds.push(vid);
+                  backfillSet.add(vid);
+                }
+              }
+            } catch (err) {
+              console.warn("Discovery backfill channel search failed:", err.message);
+            }
+          }
+
+          if (backfillIds.length > 0) {
+            const extraDetails = await fetchVideoDetailsBatch(backfillIds, apiKey);
+            const validExtra = extraDetails
+              .filter((v) => !isLikelyNonEpisode(v, true))
+              .map((v) => {
+                const { season, epNum, isFinal } = parseEpisodeNumbers(v.title, 1);
+                return { ...v, season, parsedEpNum: epNum, isFinal };
+              });
+            if (validExtra.length > 0) {
+              eps = [...eps, ...validExtra];
+            }
+          }
+        }
         eps.sort((a, b) => {
           if (a.season !== b.season) return a.season - b.season;
           const aUnnumberedFinal = a.isFinal && a.parsedEpNum === null;
