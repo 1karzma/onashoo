@@ -96,7 +96,7 @@ async function handleGetCatalog(request, env) {
   const [titlesRes, episodesRes, ratingsRes, engagementRes] = await Promise.all([
     env.DB.prepare(
       `SELECT id, title, type, genre, year, rating, trending, creator, audio,
-              runtime, play_url, poster_url, synopsis, status, created_at
+              runtime, play_url, poster_url, synopsis, status, created_at, updated_at
        FROM titles
        WHERE status = 'published'
        ORDER BY year DESC, title ASC`
@@ -165,6 +165,12 @@ async function handleGetCatalog(request, env) {
       : (Number(effectiveRating) || 0) * 0.1;
     const trendingScore = Math.round((eventScore + ratingScore) * 100) / 100;
 
+    const toIsoUtc = (ts) => {
+      if (!ts) return "";
+      const s = String(ts).trim();
+      return s.includes("T") ? s : s.replace(" ", "T") + "Z";
+    };
+
     const item = {
       id: row.id,
       title: row.title,
@@ -178,7 +184,9 @@ async function handleGetCatalog(request, env) {
       creator: row.creator || "",
       audio: row.audio || "Swahili",
       posterUrl: row.poster_url || "",
-      synopsis: row.synopsis || ""
+      synopsis: row.synopsis || "",
+      createdAt: toIsoUtc(row.created_at),
+      updatedAt: toIsoUtc(row.updated_at)
     };
 
     if (row.type === "simulizi") {

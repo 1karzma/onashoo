@@ -813,8 +813,11 @@
      ======================================================================== */
 
   function parseCreatedAt(item) {
-    if (!item || !item.createdAt) return 0;
-    const ms = Date.parse(item.createdAt);
+    const raw = item && (item.createdAt || item.created_at);
+    if (!raw) return 0;
+    const str = String(raw).trim();
+    const iso = str.includes("T") ? str : str.replace(" ", "T") + "Z";
+    const ms = Date.parse(iso);
     return Number.isNaN(ms) ? 0 : ms;
   }
 
@@ -853,11 +856,13 @@
       return true;
     });
 
-    if (tab === "new" && !q) {
+    if (tab === "new") {
       filtered = [...filtered].sort((a, b) => {
         const timeDiff = parseCreatedAt(b) - parseCreatedAt(a);
         if (timeDiff !== 0) return timeDiff;
-        return (Number(b.year) || 0) - (Number(a.year) || 0);
+        const yearDiff = (Number(b.year) || 0) - (Number(a.year) || 0);
+        if (yearDiff !== 0) return yearDiff;
+        return String(a.title || "").localeCompare(String(b.title || ""));
       });
     }
 
