@@ -1919,7 +1919,9 @@
             body: JSON.stringify({})
           });
           await loadAll();
-          showToast(`Checked ${res.checked} show(s) — ${res.addedTotal} new episode(s) added`);
+          const stoppedCount = (res.results || []).filter((r) => r.autoSyncStopped).length;
+          const stopNote = stoppedCount > 0 ? ` (${stoppedCount} ended & paused auto-sync)` : "";
+          showToast(`Checked ${res.checked} show(s) — ${res.addedTotal} new episode(s) added${stopNote}`);
         } catch (err) {
           showToast("Sync failed: " + err.message);
         } finally {
@@ -2121,7 +2123,13 @@
               showToast("Sync error: " + row.error);
             } else {
               await loadAll();
-              showToast(`${row ? row.title : id}: ${res.addedTotal} new episode(s) added`);
+              const stopNote =
+                row && row.autoSyncStopped === "finale"
+                  ? " (finale detected — auto-sync stopped)"
+                  : row && row.autoSyncStopped === "inactive_30d"
+                    ? " (30d inactive — auto-sync stopped)"
+                    : "";
+              showToast(`${row ? row.title : id}: ${res.addedTotal} new episode(s) added${stopNote}`);
             }
           } catch (err) {
             showToast("Sync failed: " + err.message);
