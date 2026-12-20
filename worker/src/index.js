@@ -1560,6 +1560,7 @@ async function handleAdminImportYoutube(request, env) {
         duration: ep.duration,
         play_url: ep.playUrl,
         thumbnail: ep.thumbnail,
+        isFinal: Boolean(ep.isFinal),
         status: "published"
       };
     });
@@ -1646,6 +1647,12 @@ async function handleAdminImportYoutube(request, env) {
     }
   }
 
+  const latestImportedSeason = episodes.length > 0
+    ? Math.max(...episodes.map((e) => e.season || 1))
+    : defaultSeason;
+  const importedHasFinale = episodes.some((e) => e.isFinal && (e.season || 1) === latestImportedSeason);
+  const initialAutoSync = type === "simulizi" && syncPlaylistId && !importedHasFinale ? 1 : 0;
+
   // Publish directly to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
   const statements = [
     env.DB.prepare(
@@ -1669,7 +1676,7 @@ async function handleAdminImportYoutube(request, env) {
          source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE titles.source_url END,
          source_playlist_id = CASE WHEN excluded.source_playlist_id != '' THEN excluded.source_playlist_id ELSE titles.source_playlist_id END,
          source_kind = CASE WHEN excluded.source_kind != '' THEN excluded.source_kind ELSE titles.source_kind END,
-         auto_sync = CASE WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN 1 ELSE titles.auto_sync END,
+         auto_sync = CASE WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN excluded.auto_sync ELSE titles.auto_sync END,
          sync_season = excluded.sync_season,
          last_synced_at = datetime('now'),
          status = 'published',
@@ -1691,7 +1698,7 @@ async function handleAdminImportYoutube(request, env) {
       type === "simulizi" ? channelUrl : "",
       syncPlaylistId,
       syncKind,
-      type === "simulizi" && syncPlaylistId ? 1 : 0,
+      initialAutoSync,
       defaultSeason,
       "",
       manualSynopsis,
@@ -1799,6 +1806,23 @@ function isLikelyNonEpisode(video, isChannelFeed) {
   return false;
 }
 
+const AUTO_SYNC_INACTIVE_DAYS = 30;
+
+function isInactiveOverDays(ts, days = AUTO_SYNC_INACTIVE_DAYS) {
+  if (!ts) return false;
+  const raw = String(ts).trim();
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T") + "Z";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return false;
+  return Date.now() - ms >= days * 24 * 60 * 60 * 1000;
+}
+
+function latestSeasonHasFinale(eps) {
+  if (!Array.isArray(eps) || eps.length === 0) return false;
+  const maxSeason = Math.max(...eps.map((e) => Number(e.season) || 1));
+  return eps.some((e) => Boolean(e.isFinal) && (Number(e.season) || 1) === maxSeason);
+}
+
 async function syncSimuliziEpisodes(env, opts = {}) {
   const apiKey = (env.YOUTUBE_API_KEY || "").trim();
   if (!apiKey) {
@@ -1808,12 +1832,12 @@ async function syncSimuliziEpisodes(env, opts = {}) {
   const targetTitleId = opts.titleId ? String(opts.titleId).trim() : "";
   const query = targetTitleId
     ? env.DB.prepare(
-        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword
+        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword, created_at, updated_at
          FROM titles
          WHERE id = ? AND type = 'simulizi'`
       ).bind(targetTitleId)
     : env.DB.prepare(
-        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword
+        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword, created_at, updated_at
          FROM titles
          WHERE type = 'simulizi' AND status IN ('published', 'draft') AND auto_sync = 1
            AND (source_playlist_id != '' OR source_url != '')`
@@ -1906,10 +1930,15 @@ async function syncSimuliziEpisodes(env, opts = {}) {
         }
 
         if (candidateIds.length === 0) {
-          await env.DB.prepare("UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?")
+          const stopInactive = Number(show.auto_sync) === 1 && isInactiveOverDays(show.updated_at || show.created_at, AUTO_SYNC_INACTIVE_DAYS);
+          await env.DB.prepare(
+            stopInactive
+              ? "UPDATE titles SET auto_sync = 0, last_synced_at = datetime('now') WHERE id = ?"
+              : "UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?"
+          )
             .bind(show.id)
             .run();
-          perShowResults.push({ id: show.id, title: show.title, added: 0 });
+          perShowResults.push({ id: show.id, title: show.title, added: 0, ...(stopInactive ? { autoSyncStopped: "inactive_30d" } : {}) });
           continue;
         }
 
@@ -1917,10 +1946,15 @@ async function syncSimuliziEpisodes(env, opts = {}) {
         const validNew = details.filter((v) => !isLikelyNonEpisode(v, isChannelFeed));
 
         if (validNew.length === 0) {
-          await env.DB.prepare("UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?")
+          const stopInactive = Number(show.auto_sync) === 1 && isInactiveOverDays(show.updated_at || show.created_at, AUTO_SYNC_INACTIVE_DAYS);
+          await env.DB.prepare(
+            stopInactive
+              ? "UPDATE titles SET auto_sync = 0, last_synced_at = datetime('now') WHERE id = ?"
+              : "UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?"
+          )
             .bind(show.id)
             .run();
-          perShowResults.push({ id: show.id, title: show.title, added: 0 });
+          perShowResults.push({ id: show.id, title: show.title, added: 0, ...(stopInactive ? { autoSyncStopped: "inactive_30d" } : {}) });
           continue;
         }
 
@@ -1966,15 +2000,28 @@ async function syncSimuliziEpisodes(env, opts = {}) {
           addedForShow++;
         }
 
+        const highestSeason = Math.max(
+          ...Array.from(maxPerSeason.keys()),
+          ...parsedNew.map((ep) => ep.season || 1)
+        );
+        const endedByFinale = parsedNew.some((ep) => ep.isFinal && (ep.season || 1) === highestSeason);
+
         statements.push(
           env.DB.prepare(
-            "UPDATE titles SET last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
+            endedByFinale
+              ? "UPDATE titles SET auto_sync = 0, last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
+              : "UPDATE titles SET last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
           ).bind(show.id)
         );
 
         await env.DB.batch(statements);
         addedTotal += addedForShow;
-        perShowResults.push({ id: show.id, title: show.title, added: addedForShow });
+        perShowResults.push({
+          id: show.id,
+          title: show.title,
+          added: addedForShow,
+          ...(endedByFinale ? { autoSyncStopped: "finale" } : {})
+        });
       } catch (err) {
         perShowResults.push({ id: show.id, title: show.title, added: 0, error: err.message });
       }
@@ -2064,8 +2111,8 @@ async function discoverCreatorShows(env, opts = {}) {
 
   const [creatorsRes, titlesRes, episodesRes, ignoredRes] = await Promise.all([
     creatorsQuery.all(),
-    env.DB.prepare("SELECT id, title, type, play_url, creator FROM titles").all(),
-    env.DB.prepare("SELECT title_id, play_url FROM episodes").all(),
+    env.DB.prepare("SELECT id, title, type, play_url, creator, auto_sync FROM titles").all(),
+    env.DB.prepare("SELECT title_id, season, episode_number, play_url FROM episodes").all(),
     env.DB.prepare("SELECT video_id FROM ignored_videos").all()
   ]);
 
@@ -2077,6 +2124,7 @@ async function discoverCreatorShows(env, opts = {}) {
   const existingTitles = titlesRes.results || [];
   const existingSlugs = new Set(existingTitles.map((t) => t.id));
   const knownVideoIds = new Set();
+  const maxSeasonByTitleId = new Map();
 
   for (const t of existingTitles) {
     const vid = extractYoutubeVideoId(t.play_url);
@@ -2085,6 +2133,8 @@ async function discoverCreatorShows(env, opts = {}) {
   for (const ep of episodesRes.results || []) {
     const vid = extractYoutubeVideoId(ep.play_url);
     if (vid) knownVideoIds.add(vid);
+    const s = Number(ep.season) || 1;
+    maxSeasonByTitleId.set(ep.title_id, Math.max(maxSeasonByTitleId.get(ep.title_id) || 0, s));
   }
   for (const ig of ignoredRes.results || []) {
     if (ig.video_id) knownVideoIds.add(ig.video_id);
@@ -2170,18 +2220,75 @@ async function discoverCreatorShows(env, opts = {}) {
       let creatorSimulizi = 0;
       let creatorMovies = 0;
 
-      // 1) Create draft Simulizi for genuinely new series
+      // 1) Create draft Simulizi for genuinely new series (or revive auto_sync if a new season drops)
       for (const [, group] of simuliziGroups.entries()) {
         const showTitle = group.baseTitle;
         const slugId = slugifyTitle(showTitle);
         if (!slugId) continue;
 
-        const alreadyExists =
-          existingSlugs.has(slugId) ||
-          existingTitles.some(
-            (t) => t.type === "simulizi" && (videoMatchesTitle(showTitle, t.title) || videoMatchesTitle(t.title, showTitle))
-          );
-        if (alreadyExists) continue;
+        const existingMatch = existingTitles.find(
+          (t) =>
+            t.type === "simulizi" &&
+            (t.id === slugId || videoMatchesTitle(showTitle, t.title) || videoMatchesTitle(t.title, showTitle))
+        );
+
+        if (existingMatch) {
+          // If auto_sync was previously stopped (e.g. after Season 1 finale) and Season 2+ appears, revive it
+          if (Number(existingMatch.auto_sync) === 0) {
+            const prevMaxSeason = maxSeasonByTitleId.get(existingMatch.id) || 1;
+            const nextSeasonEps = group.videos.filter((v) => (Number(v.season) || 1) > prevMaxSeason);
+            if (nextSeasonEps.length > 0) {
+              nextSeasonEps.sort((a, b) => {
+                if (a.season !== b.season) return a.season - b.season;
+                const aUnnumberedFinal = a.isFinal && a.parsedEpNum === null;
+                const bUnnumberedFinal = b.isFinal && b.parsedEpNum === null;
+                if (aUnnumberedFinal !== bUnnumberedFinal) return aUnnumberedFinal ? 1 : -1;
+                if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
+                  return a.parsedEpNum - b.parsedEpNum;
+                }
+                return String(a.publishedAt).localeCompare(String(b.publishedAt));
+              });
+              const usedPerSeason = new Map();
+              const maxPerSeason = new Map();
+              const newMaxSeason = Math.max(...nextSeasonEps.map((e) => e.season || 1));
+              const newSeasonEnded = latestSeasonHasFinale(nextSeasonEps);
+              const reviveStmts = [];
+              for (const ep of nextSeasonEps) {
+                const s = ep.season || 1;
+                if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+                const usedSet = usedPerSeason.get(s);
+                let epNum = ep.parsedEpNum;
+                if (!epNum || epNum < 1 || usedSet.has(epNum)) {
+                  epNum = ep.isFinal ? (maxPerSeason.get(s) || 0) + 1 : 1;
+                  while (usedSet.has(epNum)) epNum++;
+                }
+                usedSet.add(epNum);
+                maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, epNum));
+                reviveStmts.push(
+                  env.DB.prepare(
+                    `INSERT OR IGNORE INTO episodes (title_id, season, episode_number, episode_title, duration, play_url, status)
+                     VALUES (?, ?, ?, ?, ?, ?, 'published')`
+                  ).bind(existingMatch.id, s, epNum, ep.title, ep.duration, ep.playUrl)
+                );
+                knownVideoIds.add(ep.videoId);
+              }
+              reviveStmts.push(
+                env.DB.prepare(
+                  `UPDATE titles
+                   SET auto_sync = ?, sync_season = ?, source_playlist_id = CASE WHEN source_playlist_id != '' THEN source_playlist_id ELSE ? END,
+                       source_kind = CASE WHEN source_kind != '' THEN source_kind ELSE 'channel' END,
+                       last_synced_at = datetime('now'), updated_at = datetime('now')
+                   WHERE id = ?`
+                ).bind(newSeasonEnded ? 0 : 1, newMaxSeason, uploadsPlaylistId, existingMatch.id)
+              );
+              await env.DB.batch(reviveStmts);
+              existingMatch.auto_sync = newSeasonEnded ? 0 : 1;
+              maxSeasonByTitleId.set(existingMatch.id, newMaxSeason);
+            }
+          }
+          continue;
+        }
+        if (existingSlugs.has(slugId)) continue;
 
         const eps = [...group.videos];
         eps.sort((a, b) => {
@@ -2198,6 +2305,7 @@ async function discoverCreatorShows(env, opts = {}) {
         });
 
         const first = eps[0];
+        const discoveredEnded = latestSeasonHasFinale(eps);
         let synopsis = cleanSynopsis(first.description);
         const aiSynopsis = await generateSwahiliSynopsis(env, {
           title: showTitle,
@@ -2220,7 +2328,7 @@ async function discoverCreatorShows(env, opts = {}) {
                play_url, poster_url, synopsis, source_url, source_playlist_id, source_kind,
                auto_sync, sync_season, sync_keyword, last_synced_at, status, updated_at
              )
-             VALUES (?, ?, 'simulizi', '', ?, '', 0, ?, 'Swahili', '', '', ?, ?, ?, ?, 'channel', 1, ?, '', datetime('now'), 'draft', datetime('now'))`
+             VALUES (?, ?, 'simulizi', '', ?, '', 0, ?, 'Swahili', '', '', ?, ?, ?, ?, 'channel', ?, ?, '', datetime('now'), 'draft', datetime('now'))`
           ).bind(
             slugId,
             showTitle,
@@ -2230,6 +2338,7 @@ async function discoverCreatorShows(env, opts = {}) {
             synopsis,
             creator.channel_url,
             uploadsPlaylistId,
+            discoveredEnded ? 0 : 1,
             first.season || 1
           )
         ];
