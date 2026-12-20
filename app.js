@@ -856,7 +856,7 @@
       return true;
     });
 
-    if (tab === "new") {
+    if (tab === "new" || tab === "bongo" || tab === "simulizi") {
       filtered = [...filtered].sort((a, b) => {
         const timeDiff = parseCreatedAt(b) - parseCreatedAt(a);
         if (timeDiff !== 0) return timeDiff;
