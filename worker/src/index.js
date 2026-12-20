@@ -1012,6 +1012,10 @@ function parseEpisodeNumbers(videoTitle, defaultSeason = 1) {
   const seasonMatch = t.match(/\b(?:season|msimu|s)\s*0*(\d{1,2})\b/i);
   const season = seasonMatch ? Number(seasonMatch[1]) : defaultSeason;
 
+  const isFinal =
+    /\b(?:sehemu\s+ya\s+mwisho|kipindi\s+cha\s+mwisho|episode\s+ya\s+mwisho|ep\.?\s+ya\s+mwisho|final\s+episode|season\s+finale|last\s+episode|finale)\b/i.test(t) ||
+    /[\(\[\|\-\–\—]\s*mwisho\s*[\)\]]?\s*$/i.test(t);
+
   const patterns = [
     /\b(?:sehemu\s*(?:ya)?|episode|ep\.?|kipindi\s*(?:cha)?|part|pt\.?)\s*0*(\d{1,4})\b/i,
     /\bs\d{1,2}\s*e0*(\d{1,4})\b/i,
@@ -1020,9 +1024,9 @@ function parseEpisodeNumbers(videoTitle, defaultSeason = 1) {
   ];
   for (const re of patterns) {
     const m = t.match(re);
-    if (m) return { season, epNum: Number(m[1]) };
+    if (m) return { season, epNum: Number(m[1]), isFinal };
   }
-  return { season, epNum: null };
+  return { season, epNum: null, isFinal };
 }
 
 function videoMatchesTitle(videoTitle, targetTitle) {
@@ -1425,12 +1429,15 @@ async function handleAdminImportYoutube(request, env) {
   } else {
     // Parse season & episode numbers, sort cleanly, and fill any missing numbers sequentially
     const parsedEps = videos.map((v) => {
-      const { season, epNum } = parseEpisodeNumbers(v.title, defaultSeason);
-      return { ...v, season, parsedEpNum: epNum };
+      const { season, epNum, isFinal } = parseEpisodeNumbers(v.title, defaultSeason);
+      return { ...v, season, parsedEpNum: epNum, isFinal };
     });
 
     parsedEps.sort((a, b) => {
       if (a.season !== b.season) return a.season - b.season;
+      const aUnnumberedFinal = a.isFinal && a.parsedEpNum === null;
+      const bUnnumberedFinal = b.isFinal && b.parsedEpNum === null;
+      if (aUnnumberedFinal !== bUnnumberedFinal) return aUnnumberedFinal ? 1 : -1;
       if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
         return a.parsedEpNum - b.parsedEpNum;
       }
@@ -1440,12 +1447,14 @@ async function handleAdminImportYoutube(request, env) {
     });
 
     const usedPerSeason = new Map();
-    const nextNumForSeason = (s) => {
+    const maxPerSeason = new Map();
+    const nextNumForSeason = (s, afterMax = false) => {
       if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
       const set = usedPerSeason.get(s);
-      let n = 1;
+      let n = afterMax ? (maxPerSeason.get(s) || 0) + 1 : 1;
       while (set.has(n)) n++;
       set.add(n);
+      maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, n));
       return n;
     };
 
@@ -1455,9 +1464,10 @@ async function handleAdminImportYoutube(request, env) {
       const set = usedPerSeason.get(s);
       let epNum = ep.parsedEpNum;
       if (!epNum || epNum < 1 || set.has(epNum)) {
-        epNum = nextNumForSeason(s);
+        epNum = nextNumForSeason(s, ep.isFinal);
       } else {
         set.add(epNum);
+        maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, epNum));
       }
       return {
         videoId: ep.videoId,
@@ -1821,15 +1831,20 @@ async function syncSimuliziEpisodes(env, opts = {}) {
         }
 
         const parsedNew = validNew.map((v) => {
-          const { season, epNum } = parseEpisodeNumbers(v.title, defaultSeason);
-          return { ...v, season, parsedEpNum: epNum };
+          const { season, epNum, isFinal } = parseEpisodeNumbers(v.title, defaultSeason);
+          return { ...v, season, parsedEpNum: epNum, isFinal };
         });
 
         parsedNew.sort((a, b) => {
           if (a.season !== b.season) return a.season - b.season;
+          const aUnnumberedFinal = a.isFinal && a.parsedEpNum === null;
+          const bUnnumberedFinal = b.isFinal && b.parsedEpNum === null;
+          if (aUnnumberedFinal !== bUnnumberedFinal) return aUnnumberedFinal ? 1 : -1;
           if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
             return a.parsedEpNum - b.parsedEpNum;
           }
+          if (a.parsedEpNum !== null && b.parsedEpNum === null) return -1;
+          if (a.parsedEpNum === null && b.parsedEpNum !== null) return 1;
           return String(a.publishedAt).localeCompare(String(b.publishedAt));
         });
 
