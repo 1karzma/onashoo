@@ -546,6 +546,7 @@
                 <option value="bongo">Bongo Movies</option>
                 <option value="simulizi">Simulizi</option>
               </select>
+              <button id="sync-all-btn" class="btn btn-ghost">↻ Sync Episodes</button>
               <button id="yt-import-btn" class="btn btn-ghost">▶ Import from YouTube</button>
               <button id="add-title-btn" class="btn btn-primary">+ Add Title</button>
             </div>
@@ -704,6 +705,26 @@
           <div class="field form-full">
             <label for="f-synopsis">Synopsis</label>
             <textarea id="f-synopsis" class="textarea" placeholder="Short description..."></textarea>
+          </div>
+          <div id="f-sync-section" class="form-full hidden" style="border-top: 1px solid var(--border); padding-top: 14px; margin-top: 4px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="field form-full" style="margin:0;">
+              <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
+                <input id="f-auto-sync" type="checkbox" />
+                <span>Auto-sync new episodes from YouTube every 12 hours</span>
+              </label>
+            </div>
+            <div class="field form-full" style="margin:0;">
+              <label for="f-source-url">YouTube Source URL (Channel, Playlist, or Episode 1 link)</label>
+              <input id="f-source-url" class="input" type="url" placeholder="https://www.youtube.com/@ChannelHandle or playlist/video link" />
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="f-sync-keyword">Match Keyword (optional — defaults to Title)</label>
+              <input id="f-sync-keyword" class="input" placeholder="e.g. Siri ya Bandari" />
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="f-sync-season">Default Sync Season #</label>
+              <input id="f-sync-season" class="input" type="number" min="1" value="1" />
+            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1216,7 +1237,13 @@
                 .map(
                   (t) => `
               <tr>
-                <td><strong>${esc(t.title)}</strong><div style="font-size:0.76rem;color:var(--muted)">${esc(t.id)}</div></td>
+                <td>
+                  <strong>${esc(t.title)}</strong>
+                  <div style="font-size:0.76rem;color:var(--muted); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span>${esc(t.id)}</span>
+                    ${t.type === "simulizi" && Number(t.auto_sync) === 1 ? `<span class="pill pill-published" style="font-size:0.68rem; padding:1px 6px;">Auto-Sync 12h</span>` : ""}
+                  </div>
+                </td>
                 <td><span class="pill ${t.type === "simulizi" ? "pill-simulizi" : "pill-bongo"}">${t.type === "simulizi" ? "Simulizi" : "Bongo"}</span></td>
                 <td>${esc(t.genre)}</td>
                 <td>${esc(t.year)}</td>
@@ -1224,6 +1251,7 @@
                 <td>${esc(t.audio)}</td>
                 <td><span class="pill pill-${esc(t.status)}">${esc(t.status)}</span></td>
                 <td class="num">
+                  ${t.type === "simulizi" && (t.source_playlist_id || t.source_url) ? `<button class="btn btn-ghost btn-sm" data-sync="${esc(t.id)}">Sync</button>` : ""}
                   ${t.type === "simulizi" ? `<button class="btn btn-ghost btn-sm" data-eps="${esc(t.id)}">Episodes</button>` : ""}
                   <button class="btn btn-ghost btn-sm" data-poster="${esc(t.id)}">Poster</button>
                   <button class="btn btn-ghost btn-sm" data-edit="${esc(t.id)}">Edit</button>
@@ -1251,6 +1279,11 @@
         $("f-play-url").value = item ? item.play_url || "" : "";
         $("f-poster-url").value = item ? item.poster_url || "" : "";
         $("f-synopsis").value = item ? item.synopsis || "" : "";
+        $("f-auto-sync").checked = item ? Number(item.auto_sync) === 1 : false;
+        $("f-source-url").value = item ? item.source_url || "" : "";
+        $("f-sync-keyword").value = item ? item.sync_keyword || "" : "";
+        $("f-sync-season").value = item ? item.sync_season || 1 : 1;
+        $("f-sync-section").classList.toggle("hidden", $("f-type").value !== "simulizi");
         $("title-modal").classList.remove("hidden");
       }
 
@@ -1526,6 +1559,30 @@
         $("login-view").classList.remove("hidden");
       });
 
+      $("f-type").addEventListener("change", () => {
+        $("f-sync-section").classList.toggle("hidden", $("f-type").value !== "simulizi");
+      });
+
+      $("sync-all-btn").addEventListener("click", async () => {
+        const btn = $("sync-all-btn");
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Syncing...";
+        try {
+          const res = await apiFetch("/api/admin/sync-episodes", {
+            method: "POST",
+            body: JSON.stringify({})
+          });
+          await loadAll();
+          showToast(`Checked ${res.checked} show(s) — ${res.addedTotal} new episode(s) added`);
+        } catch (err) {
+          showToast("Sync failed: " + err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+
       $("title-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         $("save-title-btn").disabled = true;
@@ -1545,7 +1602,11 @@
               runtime: $("f-runtime").value.trim(),
               play_url: $("f-play-url").value.trim(),
               poster_url: $("f-poster-url").value.trim(),
-              synopsis: $("f-synopsis").value.trim()
+              synopsis: $("f-synopsis").value.trim(),
+              auto_sync: $("f-type").value === "simulizi" ? $("f-auto-sync").checked : false,
+              source_url: $("f-type").value === "simulizi" ? $("f-source-url").value.trim() : "",
+              sync_keyword: $("f-type").value === "simulizi" ? $("f-sync-keyword").value.trim() : "",
+              sync_season: $("f-type").value === "simulizi" ? (Number($("f-sync-season").value) || 1) : 1
             })
           });
           $("title-modal").classList.add("hidden");
@@ -1699,6 +1760,32 @@
       });
 
       $("titles-tbody").addEventListener("click", async (e) => {
+        const syncBtn = e.target.closest("[data-sync]");
+        if (syncBtn) {
+          const id = syncBtn.dataset.sync;
+          const orig = syncBtn.textContent;
+          syncBtn.disabled = true;
+          syncBtn.textContent = "Syncing...";
+          try {
+            const res = await apiFetch("/api/admin/sync-episodes", {
+              method: "POST",
+              body: JSON.stringify({ title_id: id })
+            });
+            const row = (res.results || [])[0];
+            if (row && row.error) {
+              showToast("Sync error: " + row.error);
+            } else {
+              await loadAll();
+              showToast(`${row ? row.title : id}: ${res.addedTotal} new episode(s) added`);
+            }
+          } catch (err) {
+            showToast("Sync failed: " + err.message);
+          } finally {
+            syncBtn.disabled = false;
+            syncBtn.textContent = orig;
+          }
+          return;
+        }
         const posterBtn = e.target.closest("[data-poster]");
         if (posterBtn) {
           const item = titlesData.find((t) => t.id === posterBtn.dataset.poster);

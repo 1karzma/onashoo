@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS titles (
   play_url TEXT NOT NULL DEFAULT '',
   poster_url TEXT NOT NULL DEFAULT '',
   synopsis TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  source_playlist_id TEXT NOT NULL DEFAULT '',
+  source_kind TEXT NOT NULL DEFAULT '',
+  auto_sync INTEGER NOT NULL DEFAULT 0 CHECK (auto_sync IN (0, 1)),
+  sync_season INTEGER NOT NULL DEFAULT 1,
+  sync_keyword TEXT NOT NULL DEFAULT '',
+  last_synced_at TEXT,
   status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('published', 'draft', 'archived')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))

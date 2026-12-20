@@ -749,9 +749,45 @@ async function handleAdminUpsertTitle(request, env) {
   const audio = VALID_AUDIO.has(b.audio) ? b.audio : "Swahili";
   const status = ["published", "draft", "archived"].includes(b.status) ? b.status : "published";
 
+  const existing = await env.DB.prepare(
+    "SELECT source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword FROM titles WHERE id = ?"
+  ).bind(id).first();
+
+  const sourceUrl = b.source_url !== undefined ? String(b.source_url || "").trim() : (existing?.source_url || "");
+  let sourcePlaylistId = existing?.source_playlist_id || "";
+  let sourceKind = existing?.source_kind || "";
+  const autoSync = type === "simulizi"
+    ? (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : (existing?.auto_sync || 0))
+    : 0;
+  const syncSeason = Math.max(1, Number(b.sync_season ?? existing?.sync_season) || 1);
+  const syncKeyword = b.sync_keyword !== undefined ? String(b.sync_keyword || "").trim() : (existing?.sync_keyword || "");
+
+  if (type === "simulizi") {
+    if (!sourceUrl) {
+      sourcePlaylistId = "";
+      sourceKind = "";
+    } else if (sourceUrl !== (existing?.source_url || "") || !sourcePlaylistId) {
+      const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+      if (apiKey) {
+        const resolved = await resolveSyncSourceFromUrl(sourceUrl, apiKey);
+        if (resolved) {
+          sourcePlaylistId = resolved.playlistId;
+          sourceKind = resolved.kind;
+        }
+      }
+    }
+  } else {
+    sourcePlaylistId = "";
+    sourceKind = "";
+  }
+
   await env.DB.prepare(
-    `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO titles (
+       id, title, type, genre, year, rating, trending, creator, audio, runtime,
+       play_url, poster_url, synopsis, source_url, source_playlist_id, source_kind,
+       auto_sync, sync_season, sync_keyword, status, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(id) DO UPDATE SET
        title = excluded.title,
        type = excluded.type,
@@ -765,6 +801,12 @@ async function handleAdminUpsertTitle(request, env) {
        play_url = excluded.play_url,
        poster_url = excluded.poster_url,
        synopsis = excluded.synopsis,
+       source_url = excluded.source_url,
+       source_playlist_id = excluded.source_playlist_id,
+       source_kind = excluded.source_kind,
+       auto_sync = excluded.auto_sync,
+       sync_season = excluded.sync_season,
+       sync_keyword = excluded.sync_keyword,
        status = excluded.status,
        updated_at = datetime('now')`
   )
@@ -782,11 +824,17 @@ async function handleAdminUpsertTitle(request, env) {
       String(b.play_url || "").trim(),
       String(b.poster_url || "").trim(),
       String(b.synopsis || "").trim(),
+      sourceUrl,
+      sourcePlaylistId,
+      sourceKind,
+      autoSync,
+      syncSeason,
+      syncKeyword,
       status
     )
     .run();
 
-  return json({ ok: true, id }, 200, request, env);
+  return json({ ok: true, id, source_playlist_id: sourcePlaylistId, source_kind: sourceKind }, 200, request, env);
 }
 
 async function handleAdminListEpisodes(request, env, url) {
@@ -1126,6 +1174,7 @@ async function fetchVideoDetailsBatch(videoIds, apiKey) {
         title: v.snippet?.title || "",
         description: v.snippet?.description || "",
         tags: Array.isArray(v.snippet?.tags) ? v.snippet.tags.slice(0, 15) : [],
+        channelId: v.snippet?.channelId || "",
         channelTitle: v.snippet?.channelTitle || "",
         publishedAt: v.snippet?.publishedAt || "",
         year: Number(String(v.snippet?.publishedAt || "").slice(0, 4)) || new Date().getFullYear(),
@@ -1485,11 +1534,35 @@ async function handleAdminImportYoutube(request, env) {
     );
   }
 
+  // Resolve durable sync source (playlist or channel's built-in UU... uploads playlist)
+  let syncPlaylistId = "";
+  let syncKind = "";
+  if (type === "simulizi") {
+    if (source.kind === "playlist" && source.playlistId) {
+      syncPlaylistId = source.playlistId;
+      syncKind = "playlist";
+    } else if (source.kind === "channel" && source.uploadsPlaylistId) {
+      syncPlaylistId = source.uploadsPlaylistId;
+      syncKind = "channel";
+    } else if (videos[0]?.channelId) {
+      const chRes = await ytApiFetch("channels", { part: "contentDetails", id: videos[0].channelId }, apiKey);
+      const uploadsId = chRes.items?.[0]?.contentDetails?.relatedPlaylists?.uploads || "";
+      if (uploadsId) {
+        syncPlaylistId = uploadsId;
+        syncKind = "channel";
+      }
+    }
+  }
+
   // Publish directly to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
   const statements = [
     env.DB.prepare(
-      `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', datetime('now'))
+      `INSERT INTO titles (
+         id, title, type, genre, year, rating, trending, creator, audio, runtime,
+         play_url, poster_url, synopsis, source_url, source_playlist_id, source_kind,
+         auto_sync, sync_season, sync_keyword, last_synced_at, status, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 'published', datetime('now'))
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
          type = excluded.type,
@@ -1501,6 +1574,12 @@ async function handleAdminImportYoutube(request, env) {
          play_url = excluded.play_url,
          poster_url = CASE WHEN titles.poster_url != '' THEN titles.poster_url ELSE excluded.poster_url END,
          synopsis = CASE WHEN ? != '' THEN ? WHEN titles.synopsis != '' THEN titles.synopsis ELSE excluded.synopsis END,
+         source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE titles.source_url END,
+         source_playlist_id = CASE WHEN excluded.source_playlist_id != '' THEN excluded.source_playlist_id ELSE titles.source_playlist_id END,
+         source_kind = CASE WHEN excluded.source_kind != '' THEN excluded.source_kind ELSE titles.source_kind END,
+         auto_sync = CASE WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN 1 ELSE titles.auto_sync END,
+         sync_season = excluded.sync_season,
+         last_synced_at = datetime('now'),
          status = 'published',
          updated_at = datetime('now')`
     ).bind(
@@ -1517,6 +1596,12 @@ async function handleAdminImportYoutube(request, env) {
       titleRecord.play_url,
       titleRecord.poster_url,
       titleRecord.synopsis,
+      type === "simulizi" ? channelUrl : "",
+      syncPlaylistId,
+      syncKind,
+      type === "simulizi" && syncPlaylistId ? 1 : 0,
+      defaultSeason,
+      "",
       manualSynopsis,
       manualSynopsis
     )
@@ -1556,6 +1641,255 @@ async function handleAdminImportYoutube(request, env) {
     request,
     env
   );
+}
+
+/* ==========================================================================
+   Automatic Simulizi Episode Sync (Cron + Admin Trigger)
+   ========================================================================== */
+
+function extractYoutubeVideoId(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s.startsWith("http") ? s : "https://" + s);
+    if (u.hostname.includes("youtu.be")) return u.pathname.replace(/^\/+/, "").split("/")[0] || "";
+    const v = u.searchParams.get("v");
+    if (v) return v;
+    const m = u.pathname.match(/\/(?:embed|shorts|live)\/([^/?#]+)/i);
+    if (m) return m[1];
+  } catch {
+    const m = s.match(/(?:v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+async function resolveSyncSourceFromUrl(rawUrl, apiKey) {
+  if (!rawUrl || !apiKey) return null;
+  const source = await resolveYoutubeSource(rawUrl, apiKey);
+  if (source.kind === "playlist" && source.playlistId) {
+    return { playlistId: source.playlistId, kind: "playlist" };
+  }
+  if (source.kind === "channel" && source.uploadsPlaylistId) {
+    return { playlistId: source.uploadsPlaylistId, kind: "channel" };
+  }
+  if (source.kind === "video" && source.videoId) {
+    const vids = await fetchVideoDetailsBatch([source.videoId], apiKey);
+    const chId = vids[0]?.channelId;
+    if (chId) {
+      const chRes = await ytApiFetch("channels", { part: "contentDetails", id: chId }, apiKey);
+      const uploadsId = chRes.items?.[0]?.contentDetails?.relatedPlaylists?.uploads || "";
+      if (uploadsId) {
+        return { playlistId: uploadsId, kind: "channel" };
+      }
+    }
+  }
+  return null;
+}
+
+function isLikelyNonEpisode(video, isChannelFeed) {
+  const title = String(video.title || "");
+  if (/\b(trailer|teaser|promo|preview|#shorts|shorts)\b/i.test(title)) return true;
+  const minSec = isChannelFeed ? 180 : 120;
+  if (video.durationSeconds > 0 && video.durationSeconds < minSec) return true;
+  return false;
+}
+
+async function syncSimuliziEpisodes(env, opts = {}) {
+  const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+  if (!apiKey) {
+    return { ok: false, error: "YOUTUBE_API_KEY secret is not configured on the Worker.", checked: 0, addedTotal: 0, results: [] };
+  }
+
+  const targetTitleId = opts.titleId ? String(opts.titleId).trim() : "";
+  const query = targetTitleId
+    ? env.DB.prepare(
+        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword
+         FROM titles
+         WHERE id = ? AND type = 'simulizi'`
+      ).bind(targetTitleId)
+    : env.DB.prepare(
+        `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword
+         FROM titles
+         WHERE type = 'simulizi' AND status = 'published' AND auto_sync = 1
+           AND (source_playlist_id != '' OR source_url != '')`
+      );
+
+  const { results: shows = [] } = await query.all();
+  if (shows.length === 0) {
+    return { ok: true, checked: 0, addedTotal: 0, results: [] };
+  }
+
+  // Group shows by resolved playlistId so shared channels are fetched only once
+  const byPlaylist = new Map();
+  const perShowResults = [];
+
+  for (const show of shows) {
+    let playlistId = String(show.source_playlist_id || "").trim();
+    let kind = String(show.source_kind || "").trim() || "channel";
+
+    if (!playlistId && show.source_url) {
+      try {
+        const resolved = await resolveSyncSourceFromUrl(show.source_url, apiKey);
+        if (resolved) {
+          playlistId = resolved.playlistId;
+          kind = resolved.kind;
+          await env.DB.prepare(
+            "UPDATE titles SET source_playlist_id = ?, source_kind = ? WHERE id = ?"
+          ).bind(playlistId, kind, show.id).run();
+        }
+      } catch (err) {
+        perShowResults.push({ id: show.id, title: show.title, added: 0, error: err.message });
+        continue;
+      }
+    }
+
+    if (!playlistId) {
+      perShowResults.push({ id: show.id, title: show.title, added: 0, error: "No YouTube source URL configured" });
+      continue;
+    }
+
+    if (!byPlaylist.has(playlistId)) byPlaylist.set(playlistId, []);
+    byPlaylist.get(playlistId).push({ ...show, source_playlist_id: playlistId, source_kind: kind });
+  }
+
+  let addedTotal = 0;
+
+  for (const [playlistId, groupShows] of byPlaylist.entries()) {
+    let feedItems = [];
+    try {
+      // 1 page = up to 50 latest uploads/playlist items (1 YouTube API quota unit)
+      feedItems = await fetchPlaylistVideoIds(playlistId, apiKey, 1);
+    } catch (err) {
+      for (const s of groupShows) {
+        perShowResults.push({ id: s.id, title: s.title, added: 0, error: err.message });
+      }
+      continue;
+    }
+
+    for (const show of groupShows) {
+      try {
+        const epRes = await env.DB.prepare(
+          "SELECT season, episode_number, play_url FROM episodes WHERE title_id = ?"
+        ).bind(show.id).all();
+        const existingEps = epRes.results || [];
+
+        const existingVideoIds = new Set();
+        const usedPerSeason = new Map();
+        const maxPerSeason = new Map();
+
+        for (const ep of existingEps) {
+          const vid = extractYoutubeVideoId(ep.play_url);
+          if (vid) existingVideoIds.add(vid);
+          const s = Number(ep.season) || 1;
+          const n = Number(ep.episode_number) || 0;
+          if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+          usedPerSeason.get(s).add(n);
+          maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, n));
+        }
+
+        const isChannelFeed = show.source_kind !== "playlist";
+        const keyword = String(show.sync_keyword || "").trim() || show.title;
+        const defaultSeason = Math.max(1, Number(show.sync_season) || 1);
+
+        const candidateIds = [];
+        for (const item of feedItems) {
+          if (!item.videoId || existingVideoIds.has(item.videoId)) continue;
+          if (isChannelFeed || show.sync_keyword) {
+            if (!videoMatchesTitle(item.title, keyword)) continue;
+          }
+          candidateIds.push(item.videoId);
+        }
+
+        if (candidateIds.length === 0) {
+          await env.DB.prepare("UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?")
+            .bind(show.id)
+            .run();
+          perShowResults.push({ id: show.id, title: show.title, added: 0 });
+          continue;
+        }
+
+        const details = await fetchVideoDetailsBatch(candidateIds, apiKey);
+        const validNew = details.filter((v) => !isLikelyNonEpisode(v, isChannelFeed));
+
+        if (validNew.length === 0) {
+          await env.DB.prepare("UPDATE titles SET last_synced_at = datetime('now') WHERE id = ?")
+            .bind(show.id)
+            .run();
+          perShowResults.push({ id: show.id, title: show.title, added: 0 });
+          continue;
+        }
+
+        const parsedNew = validNew.map((v) => {
+          const { season, epNum } = parseEpisodeNumbers(v.title, defaultSeason);
+          return { ...v, season, parsedEpNum: epNum };
+        });
+
+        parsedNew.sort((a, b) => {
+          if (a.season !== b.season) return a.season - b.season;
+          if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
+            return a.parsedEpNum - b.parsedEpNum;
+          }
+          return String(a.publishedAt).localeCompare(String(b.publishedAt));
+        });
+
+        const statements = [];
+        let addedForShow = 0;
+
+        for (const ep of parsedNew) {
+          const s = ep.season;
+          if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+          const usedSet = usedPerSeason.get(s);
+          let epNum = ep.parsedEpNum;
+          if (!epNum || epNum < 1 || usedSet.has(epNum)) {
+            epNum = (maxPerSeason.get(s) || 0) + 1;
+            while (usedSet.has(epNum)) epNum++;
+          }
+          usedSet.add(epNum);
+          maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, epNum));
+
+          statements.push(
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO episodes (title_id, season, episode_number, episode_title, duration, play_url, status)
+               VALUES (?, ?, ?, ?, ?, ?, 'published')`
+            ).bind(show.id, s, epNum, ep.title, ep.duration, ep.playUrl)
+          );
+          addedForShow++;
+        }
+
+        statements.push(
+          env.DB.prepare(
+            "UPDATE titles SET last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
+          ).bind(show.id)
+        );
+
+        await env.DB.batch(statements);
+        addedTotal += addedForShow;
+        perShowResults.push({ id: show.id, title: show.title, added: addedForShow });
+      } catch (err) {
+        perShowResults.push({ id: show.id, title: show.title, added: 0, error: err.message });
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    checked: shows.length,
+    addedTotal,
+    results: perShowResults
+  };
+}
+
+async function handleAdminSyncEpisodes(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const summary = await syncSimuliziEpisodes(env, { titleId: body.title_id || null });
+  return json(summary, summary.ok ? 200 : 500, request, env);
 }
 
 export default {
@@ -1622,6 +1956,9 @@ export default {
       if (request.method === "POST" && path === "/api/admin/import-youtube") {
         return await handleAdminImportYoutube(request, env);
       }
+      if (request.method === "POST" && path === "/api/admin/sync-episodes") {
+        return await handleAdminSyncEpisodes(request, env);
+      }
       if (request.method === "POST" && path === "/api/admin/upload-poster") {
         return await handleAdminUploadPoster(request, env);
       }
@@ -1636,5 +1973,13 @@ export default {
     } catch (err) {
       return json({ ok: false, error: err && err.message ? err.message : "Internal error" }, 500, request, env);
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      syncSimuliziEpisodes(env)
+        .then((res) => console.log("Scheduled Simulizi sync:", JSON.stringify(res)))
+        .catch((err) => console.error("Scheduled Simulizi sync error:", err))
+    );
   }
 };
