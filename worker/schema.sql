@@ -94,9 +94,21 @@ CREATE TABLE IF NOT EXISTS creators (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
   channel_url TEXT NOT NULL,
+  uploads_playlist_id TEXT NOT NULL DEFAULT '',
+  auto_discover INTEGER NOT NULL DEFAULT 1 CHECK (auto_discover IN (0, 1)),
+  discover_format TEXT NOT NULL DEFAULT 'both' CHECK (discover_format IN ('both', 'simulizi', 'bongo')),
+  min_movie_views INTEGER NOT NULL DEFAULT 100000,
+  last_discovered_at TEXT,
   notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ignored_videos (
+  video_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT 'deleted',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_titles_status ON titles(status);

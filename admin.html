@@ -547,6 +547,12 @@
                 <option value="bongo">Bongo Movies</option>
                 <option value="simulizi">Simulizi</option>
               </select>
+              <select id="content-status-filter" class="select">
+                <option value="all">All Status</option>
+                <option value="published">Published</option>
+                <option value="draft">Drafts</option>
+                <option value="archived">Archived</option>
+              </select>
               <button id="sync-all-btn" class="btn btn-ghost">↻ Sync Episodes</button>
               <button id="yt-import-btn" class="btn btn-ghost">▶ Import from YouTube</button>
               <button id="add-title-btn" class="btn btn-primary">+ Add Title</button>
@@ -582,6 +588,7 @@
             </div>
             <div class="toolbar">
               <input id="creators-search" class="input" type="search" placeholder="Filter creators..." />
+              <button id="discover-all-btn" class="btn btn-ghost">✦ Discover New Shows</button>
               <button id="add-creator-btn" class="btn btn-primary">+ Add Creator</button>
             </div>
           </div>
@@ -591,6 +598,7 @@
                 <tr>
                   <th>Creator / Director</th>
                   <th>YouTube Channel</th>
+                  <th>Auto-Discover (12h)</th>
                   <th class="num">Titles</th>
                   <th>Notes</th>
                   <th class="num">Actions</th>
@@ -837,6 +845,24 @@
           <div class="field form-full">
             <label for="c-notes">Notes (optional)</label>
             <input id="c-notes" class="input" placeholder="e.g. Simulizi za mapenzi, uploads every Friday" />
+          </div>
+          <div class="field form-full" style="border-top: 1px solid var(--border); padding-top: 12px; margin-top: 2px;">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
+              <input id="c-auto-discover" type="checkbox" checked />
+              <span>Auto-discover new shows &amp; movies every 12 hours (saves as Draft)</span>
+            </label>
+          </div>
+          <div class="field">
+            <label for="c-discover-format">Discover Format</label>
+            <select id="c-discover-format" class="select">
+              <option value="both">Both (Simulizi &amp; Movies)</option>
+              <option value="simulizi">Simulizi Only</option>
+              <option value="bongo">Bongo Movies Only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="c-min-movie-views">Min Views for Movies (35m+)</label>
+            <input id="c-min-movie-views" class="input" type="number" min="0" step="1000" value="100000" />
           </div>
         </div>
         <div class="modal-footer">
@@ -1091,6 +1117,13 @@
         }
       }
 
+      function formatCompactViews(n) {
+        const num = Number(n) || 0;
+        if (num >= 1000000) return (num / 1000000).toFixed(num % 1000000 === 0 ? 0 : 1) + "M";
+        if (num >= 1000) return Math.round(num / 1000) + "K";
+        return String(num);
+      }
+
       function renderCreators() {
         populateCreatorSelects();
         const q = ($("creators-search") ? $("creators-search").value : "").trim().toLowerCase();
@@ -1103,10 +1136,17 @@
         if (!tbody) return;
         tbody.innerHTML =
           filtered.length === 0
-            ? `<tr><td colspan="5" class="empty">${creatorsData.length === 0 ? "No saved creators yet. Click \"+ Add Creator\" to save a channel." : "No matching creators."}</td></tr>`
+            ? `<tr><td colspan="6" class="empty">${creatorsData.length === 0 ? "No saved creators yet. Click \"+ Add Creator\" to save a channel." : "No matching creators."}</td></tr>`
             : filtered
-                .map(
-                  (c) => `
+                .map((c) => {
+                  const isAuto = Number(c.auto_discover ?? 1) === 1;
+                  const fmtLabel =
+                    c.discover_format === "simulizi"
+                      ? "Simulizi"
+                      : c.discover_format === "bongo"
+                        ? `Movies ${formatCompactViews(c.min_movie_views ?? 100000)}+`
+                        : `Both · ${formatCompactViews(c.min_movie_views ?? 100000)}+`;
+                  return `
               <tr>
                 <td><strong>${esc(c.name)}</strong></td>
                 <td>
@@ -1114,15 +1154,21 @@
                     ${esc(c.channel_url)} ↗
                   </a>
                 </td>
+                <td>
+                  ${isAuto
+                    ? `<span class="pill pill-published">${esc(fmtLabel)}</span>`
+                    : `<span class="pill pill-draft">Off</span>`}
+                </td>
                 <td class="num">${Number(c.titles_count || 0)}</td>
-                <td style="color:var(--muted); max-width:240px;">${esc(c.notes || "—")}</td>
+                <td style="color:var(--muted); max-width:220px;">${esc(c.notes || "—")}</td>
                 <td class="num" style="white-space:nowrap;">
+                  <button class="btn btn-ghost btn-sm" data-discover-creator="${esc(c.id)}">✦ Discover</button>
                   <button class="btn btn-primary btn-sm" data-import-creator="${esc(c.id)}">▶ Import Show</button>
                   <button class="btn btn-ghost btn-sm" data-edit-creator="${esc(c.id)}">Edit</button>
                   <button class="btn btn-danger btn-sm" data-del-creator="${esc(c.id)}">Delete</button>
                 </td>
-              </tr>`
-                )
+              </tr>`;
+                })
                 .join("");
       }
 
@@ -1132,6 +1178,9 @@
         $("c-name").value = item ? item.name || "" : "";
         $("c-channel-url").value = item ? item.channel_url || "" : "";
         $("c-notes").value = item ? item.notes || "" : "";
+        $("c-auto-discover").checked = item ? Number(item.auto_discover ?? 1) === 1 : true;
+        $("c-discover-format").value = item ? item.discover_format || "both" : "both";
+        $("c-min-movie-views").value = item ? (item.min_movie_views ?? 100000) : 100000;
         $("creator-modal").classList.remove("hidden");
         $("c-name").focus();
       }
@@ -1367,8 +1416,10 @@
       function renderTitles() {
         const q = $("content-search").value.trim().toLowerCase();
         const typeFilter = $("content-type-filter").value;
+        const statusFilter = $("content-status-filter") ? $("content-status-filter").value : "all";
         const filtered = titlesData.filter((t) => {
           if (typeFilter !== "all" && t.type !== typeFilter) return false;
+          if (statusFilter !== "all" && t.status !== statusFilter) return false;
           if (q && !`${t.title} ${t.genre} ${t.creator} ${t.id}`.toLowerCase().includes(q)) return false;
           return true;
         });
@@ -1554,6 +1605,7 @@
       $("show-sort").addEventListener("change", renderShowsTable);
       $("content-search").addEventListener("input", renderTitles);
       $("content-type-filter").addEventListener("change", renderTitles);
+      $("content-status-filter").addEventListener("change", renderTitles);
       $("add-title-btn").addEventListener("click", () => openTitleModal(null));
       $("close-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("cancel-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
@@ -1565,6 +1617,28 @@
       $("close-creator-modal").addEventListener("click", () => $("creator-modal").classList.add("hidden"));
       $("cancel-creator-modal").addEventListener("click", () => $("creator-modal").classList.add("hidden"));
 
+      $("discover-all-btn").addEventListener("click", async () => {
+        const btn = $("discover-all-btn");
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Scanning...";
+        try {
+          const res = await apiFetch("/api/admin/discover-shows", {
+            method: "POST",
+            body: JSON.stringify({})
+          });
+          await loadAll();
+          showToast(
+            `Scanned ${res.checkedCreators} creator(s) — ${res.discoveredSimulizi} new Simulizi, ${res.discoveredMovies} new Movie(s) saved as Draft`
+          );
+        } catch (err) {
+          showToast("Discovery failed: " + err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+
       $("creator-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         $("save-creator-btn").disabled = true;
@@ -1575,7 +1649,10 @@
               id: $("c-id").value ? Number($("c-id").value) : null,
               name: $("c-name").value.trim(),
               channel_url: $("c-channel-url").value.trim(),
-              notes: $("c-notes").value.trim()
+              notes: $("c-notes").value.trim(),
+              auto_discover: $("c-auto-discover").checked,
+              discover_format: $("c-discover-format").value,
+              min_movie_views: Math.max(0, Number($("c-min-movie-views").value) || 0)
             })
           });
           $("creator-modal").classList.add("hidden");
@@ -1606,6 +1683,34 @@
       }
 
       $("creators-tbody").addEventListener("click", async (e) => {
+        const discoverBtn = e.target.closest("[data-discover-creator]");
+        if (discoverBtn) {
+          const id = Number(discoverBtn.dataset.discoverCreator);
+          const orig = discoverBtn.textContent;
+          discoverBtn.disabled = true;
+          discoverBtn.textContent = "Scanning...";
+          try {
+            const res = await apiFetch("/api/admin/discover-shows", {
+              method: "POST",
+              body: JSON.stringify({ creator_id: id })
+            });
+            const row = (res.results || [])[0];
+            if (row && row.error) {
+              showToast("Discovery error: " + row.error);
+            } else {
+              await loadAll();
+              showToast(
+                `${row ? row.creator : "Creator"}: ${res.discoveredSimulizi} Simulizi, ${res.discoveredMovies} Movie(s) drafted`
+              );
+            }
+          } catch (err) {
+            showToast("Discovery failed: " + err.message);
+          } finally {
+            discoverBtn.disabled = false;
+            discoverBtn.textContent = orig;
+          }
+          return;
+        }
         const importBtn = e.target.closest("[data-import-creator]");
         if (importBtn) {
           const item = creatorsData.find((c) => String(c.id) === String(importBtn.dataset.importCreator));

@@ -840,7 +840,9 @@ async function handleAdminUpsertTitle(request, env) {
 async function handleAdminListCreators(request, env) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
   const res = await env.DB.prepare(
-    `SELECT c.id, c.name, c.channel_url, c.notes, c.created_at, c.updated_at,
+    `SELECT c.id, c.name, c.channel_url, c.uploads_playlist_id, c.auto_discover,
+            c.discover_format, c.min_movie_views, c.last_discovered_at, c.notes,
+            c.created_at, c.updated_at,
             (SELECT COUNT(*) FROM titles t WHERE LOWER(TRIM(t.creator)) = LOWER(TRIM(c.name))) AS titles_count
      FROM creators c
      ORDER BY LOWER(c.name) ASC`
@@ -861,30 +863,59 @@ async function handleAdminUpsertCreator(request, env) {
   const name = String(b.name || "").trim();
   const channelUrl = String(b.channel_url || "").trim();
   const notes = String(b.notes || "").trim();
+  const autoDiscover = b.auto_discover === undefined ? 1 : (b.auto_discover ? 1 : 0);
+  const discoverFormat = ["both", "simulizi", "bongo"].includes(b.discover_format) ? b.discover_format : "both";
+  const minMovieViews = Math.max(0, Number(b.min_movie_views ?? 100000) || 0);
 
   if (!name || !channelUrl) {
     return json({ ok: false, error: "name and channel_url are required" }, 400, request, env);
   }
 
+  let uploadsPlaylistId = "";
+  const existing = id
+    ? await env.DB.prepare("SELECT channel_url, uploads_playlist_id FROM creators WHERE id = ?").bind(id).first()
+    : await env.DB.prepare("SELECT channel_url, uploads_playlist_id FROM creators WHERE name = ?").bind(name).first();
+
+  if (existing && existing.channel_url === channelUrl && existing.uploads_playlist_id) {
+    uploadsPlaylistId = existing.uploads_playlist_id;
+  } else {
+    const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+    if (apiKey) {
+      try {
+        const resolved = await resolveSyncSourceFromUrl(channelUrl, apiKey);
+        if (resolved && resolved.playlistId) uploadsPlaylistId = resolved.playlistId;
+      } catch (err) {
+        console.warn("Could not pre-resolve creator uploads playlist:", err.message);
+      }
+    }
+  }
+
   if (id) {
     await env.DB.prepare(
       `UPDATE creators
-       SET name = ?, channel_url = ?, notes = ?, updated_at = datetime('now')
+       SET name = ?, channel_url = ?, uploads_playlist_id = ?, auto_discover = ?,
+           discover_format = ?, min_movie_views = ?, notes = ?, updated_at = datetime('now')
        WHERE id = ?`
-    ).bind(name, channelUrl, notes, id).run();
-    return json({ ok: true, id }, 200, request, env);
+    ).bind(name, channelUrl, uploadsPlaylistId, autoDiscover, discoverFormat, minMovieViews, notes, id).run();
+    return json({ ok: true, id, uploads_playlist_id: uploadsPlaylistId }, 200, request, env);
   }
 
   const res = await env.DB.prepare(
-    `INSERT INTO creators (name, channel_url, notes, updated_at)
-     VALUES (?, ?, ?, datetime('now'))
+    `INSERT INTO creators (
+       name, channel_url, uploads_playlist_id, auto_discover, discover_format, min_movie_views, notes, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(name) DO UPDATE SET
        channel_url = excluded.channel_url,
+       uploads_playlist_id = CASE WHEN excluded.uploads_playlist_id != '' THEN excluded.uploads_playlist_id ELSE creators.uploads_playlist_id END,
+       auto_discover = excluded.auto_discover,
+       discover_format = excluded.discover_format,
+       min_movie_views = excluded.min_movie_views,
        notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE creators.notes END,
        updated_at = datetime('now')`
-  ).bind(name, channelUrl, notes).run();
+  ).bind(name, channelUrl, uploadsPlaylistId, autoDiscover, discoverFormat, minMovieViews, notes).run();
 
-  return json({ ok: true, id: res.meta?.last_row_id || null }, 200, request, env);
+  return json({ ok: true, id: res.meta?.last_row_id || null, uploads_playlist_id: uploadsPlaylistId }, 200, request, env);
 }
 
 async function handleAdminListEpisodes(request, env, url) {
@@ -1220,7 +1251,7 @@ async function fetchVideoDetailsBatch(videoIds, apiKey) {
   const details = [];
   for (let i = 0; i < videoIds.length; i += 50) {
     const chunk = videoIds.slice(i, i + 50);
-    const data = await ytApiFetch("videos", { part: "snippet,contentDetails", id: chunk.join(",") }, apiKey);
+    const data = await ytApiFetch("videos", { part: "snippet,contentDetails,statistics", id: chunk.join(",") }, apiKey);
     for (const v of data.items || []) {
       const dur = parseIsoDuration(v.contentDetails?.duration);
       details.push({
@@ -1234,6 +1265,7 @@ async function fetchVideoDetailsBatch(videoIds, apiKey) {
         year: Number(String(v.snippet?.publishedAt || "").slice(0, 4)) || new Date().getFullYear(),
         durationSeconds: dur.seconds,
         duration: dur.label,
+        viewCount: Number(v.statistics?.viewCount) || 0,
         thumbnail: pickBestThumbnail(v.snippet?.thumbnails),
         playUrl: `https://www.youtube.com/watch?v=${v.id}`
       });
@@ -1783,7 +1815,7 @@ async function syncSimuliziEpisodes(env, opts = {}) {
     : env.DB.prepare(
         `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword
          FROM titles
-         WHERE type = 'simulizi' AND status = 'published' AND auto_sync = 1
+         WHERE type = 'simulizi' AND status IN ('published', 'draft') AND auto_sync = 1
            AND (source_playlist_id != '' OR source_url != '')`
       );
 
@@ -1969,6 +2001,349 @@ async function handleAdminSyncEpisodes(request, env) {
   return json(summary, summary.ok ? 200 : 500, request, env);
 }
 
+/* ==========================================================================
+   Automatic New Show & 100K+ Movie Discovery from Saved Creators (Drafts)
+   ========================================================================== */
+
+const MIN_DISCOVER_MOVIE_SECONDS = 35 * 60; // 35 minutes
+
+function extractBaseShowTitle(videoTitle) {
+  let s = String(videoTitle || "").trim();
+  // Remove hashtags and bracketed promos
+  s = s.replace(/#\S+/g, " ");
+  s = s.replace(/[\(\[]\s*(?:official|full\s*movie|bongo\s*movie|swahili\s*movie|simulizi\s*mpya|new\s*movie|mwisho|hd|4k|20\d\d)[^\)\]]*[\)\]]/gi, " ");
+  // Cut at episode / season markers and take what precedes them if meaningful
+  const markerRe = /\b(?:season\s*\d+|msimu\s*(?:wa\s*)?\d+|sehemu\s*(?:ya\s*)?(?:\d+|mwisho)|kipindi\s*(?:cha\s*)?(?:\d+|mwisho)|episode\s*(?:ya\s*)?(?:\d+|mwisho)|ep\.?\s*(?:ya\s*)?(?:\d+|mwisho)|part\s*\d+|pt\.?\s*\d+|s\d{1,2}\s*e\d{1,4}|final\s+episode|season\s+finale|last\s+episode)\b/i;
+  const m = s.match(markerRe);
+  if (m && m.index > 2) {
+    s = s.slice(0, m.index);
+  } else {
+    s = s.replace(markerRe, " ");
+  }
+  // Take primary segment before pipe/separator if it looks like a show title
+  const pipeParts = s.split(/\s*[\|•]\s*/).map((p) => p.trim()).filter(Boolean);
+  if (pipeParts.length > 1) {
+    const nonGeneric = pipeParts.find(
+      (p) => p.length >= 3 && !/^(simulizi|bongo\s*movie|filamu|tamthilia|new|mpya|official|full\s*movie|swahili)/i.test(p)
+    );
+    if (nonGeneric) s = nonGeneric;
+  }
+  // Strip common prefix/suffix noise
+  s = s
+    .replace(/^(?:simulizi\s*(?:ya|mpya)?|bongo\s*movie|filamu\s*(?:ya|mpya)?|tamthilia\s*(?:ya)?)\s*[:\-–—]?\s*/i, "")
+    .replace(/[\s:\-–—\/]+(?:full\s*movie|bongo\s*movie|swahili\s*movie|simulizi\s*mpya|official\s*movie|mwisho|20\d\d)\s*$/i, "")
+    .replace(/^[\s:\-–—\|"'“”]+|[\s:\-–—\|"'“”]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Convert ALL CAPS titles to clean Title Case
+  if (s && s === s.toUpperCase() && /[A-Z]/.test(s)) {
+    s = s
+      .toLowerCase()
+      .replace(/(^|\s)([a-z])/g, (_, sp, ch) => sp + ch.toUpperCase());
+  }
+  return s;
+}
+
+async function discoverCreatorShows(env, opts = {}) {
+  const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+  if (!apiKey) {
+    return { ok: false, error: "YOUTUBE_API_KEY secret is not configured on the Worker.", checkedCreators: 0, discoveredSimulizi: 0, discoveredMovies: 0, results: [] };
+  }
+
+  const targetCreatorId = opts.creatorId ? Number(opts.creatorId) : null;
+  const creatorsQuery = targetCreatorId
+    ? env.DB.prepare(
+        `SELECT id, name, channel_url, uploads_playlist_id, auto_discover, discover_format, min_movie_views
+         FROM creators WHERE id = ?`
+      ).bind(targetCreatorId)
+    : env.DB.prepare(
+        `SELECT id, name, channel_url, uploads_playlist_id, auto_discover, discover_format, min_movie_views
+         FROM creators WHERE auto_discover = 1`
+      );
+
+  const [creatorsRes, titlesRes, episodesRes, ignoredRes] = await Promise.all([
+    creatorsQuery.all(),
+    env.DB.prepare("SELECT id, title, type, play_url, creator FROM titles").all(),
+    env.DB.prepare("SELECT title_id, play_url FROM episodes").all(),
+    env.DB.prepare("SELECT video_id FROM ignored_videos").all()
+  ]);
+
+  const creators = creatorsRes.results || [];
+  if (creators.length === 0) {
+    return { ok: true, checkedCreators: 0, discoveredSimulizi: 0, discoveredMovies: 0, results: [] };
+  }
+
+  const existingTitles = titlesRes.results || [];
+  const existingSlugs = new Set(existingTitles.map((t) => t.id));
+  const knownVideoIds = new Set();
+
+  for (const t of existingTitles) {
+    const vid = extractYoutubeVideoId(t.play_url);
+    if (vid) knownVideoIds.add(vid);
+  }
+  for (const ep of episodesRes.results || []) {
+    const vid = extractYoutubeVideoId(ep.play_url);
+    if (vid) knownVideoIds.add(vid);
+  }
+  for (const ig of ignoredRes.results || []) {
+    if (ig.video_id) knownVideoIds.add(ig.video_id);
+  }
+
+  let discoveredSimulizi = 0;
+  let discoveredMovies = 0;
+  const results = [];
+
+  for (const creator of creators) {
+    try {
+      let uploadsPlaylistId = String(creator.uploads_playlist_id || "").trim();
+      if (!uploadsPlaylistId && creator.channel_url) {
+        const resolved = await resolveSyncSourceFromUrl(creator.channel_url, apiKey);
+        if (resolved && resolved.playlistId) {
+          uploadsPlaylistId = resolved.playlistId;
+          await env.DB.prepare("UPDATE creators SET uploads_playlist_id = ? WHERE id = ?")
+            .bind(uploadsPlaylistId, creator.id)
+            .run();
+        }
+      }
+
+      if (!uploadsPlaylistId) {
+        results.push({ creator: creator.name, simulizi: 0, movies: 0, error: "Could not resolve channel uploads playlist" });
+        continue;
+      }
+
+      const feedItems = await fetchPlaylistVideoIds(uploadsPlaylistId, apiKey, 1);
+      const unseenIds = feedItems
+        .map((it) => it.videoId)
+        .filter((vid) => vid && !knownVideoIds.has(vid));
+
+      if (unseenIds.length === 0) {
+        await env.DB.prepare("UPDATE creators SET last_discovered_at = datetime('now') WHERE id = ?")
+          .bind(creator.id)
+          .run();
+        results.push({ creator: creator.name, simulizi: 0, movies: 0 });
+        continue;
+      }
+
+      const details = await fetchVideoDetailsBatch(unseenIds, apiKey);
+      const candidates = details.filter((v) => !isLikelyNonEpisode(v, true));
+
+      const format = creator.discover_format || "both";
+      const allowSimulizi = format === "both" || format === "simulizi";
+      const allowMovies = format === "both" || format === "bongo";
+      const minViews = Math.max(0, Number(creator.min_movie_views ?? 100000) || 0);
+
+      // Parse every candidate to separate episodic Simulizi from standalone Bongo Movies
+      const parsed = candidates.map((v) => {
+        const { season, epNum, isFinal } = parseEpisodeNumbers(v.title, 1);
+        const baseTitle = extractBaseShowTitle(v.title);
+        const normBase = normalizeMatchText(baseTitle);
+        return { ...v, season, parsedEpNum: epNum, isFinal, baseTitle, normBase };
+      });
+
+      const baseCounts = new Map();
+      for (const p of parsed) {
+        if (p.normBase && p.normBase.length >= 3) {
+          baseCounts.set(p.normBase, (baseCounts.get(p.normBase) || 0) + 1);
+        }
+      }
+
+      const simuliziGroups = new Map();
+      const movieCandidates = [];
+
+      for (const p of parsed) {
+        const looksEpisodic = p.parsedEpNum !== null || p.isFinal || (p.normBase && (baseCounts.get(p.normBase) || 0) >= 2);
+        if (looksEpisodic) {
+          if (allowSimulizi && p.baseTitle && p.baseTitle.length >= 2 && p.normBase) {
+            if (!simuliziGroups.has(p.normBase)) {
+              simuliziGroups.set(p.normBase, { baseTitle: p.baseTitle, videos: [] });
+            }
+            simuliziGroups.get(p.normBase).videos.push(p);
+          }
+        } else if (allowMovies) {
+          if (p.durationSeconds >= MIN_DISCOVER_MOVIE_SECONDS && p.viewCount >= minViews) {
+            movieCandidates.push(p);
+          }
+        }
+      }
+
+      let creatorSimulizi = 0;
+      let creatorMovies = 0;
+
+      // 1) Create draft Simulizi for genuinely new series
+      for (const [, group] of simuliziGroups.entries()) {
+        const showTitle = group.baseTitle;
+        const slugId = slugifyTitle(showTitle);
+        if (!slugId) continue;
+
+        const alreadyExists =
+          existingSlugs.has(slugId) ||
+          existingTitles.some(
+            (t) => t.type === "simulizi" && (videoMatchesTitle(showTitle, t.title) || videoMatchesTitle(t.title, showTitle))
+          );
+        if (alreadyExists) continue;
+
+        const eps = [...group.videos];
+        eps.sort((a, b) => {
+          if (a.season !== b.season) return a.season - b.season;
+          const aUnnumberedFinal = a.isFinal && a.parsedEpNum === null;
+          const bUnnumberedFinal = b.isFinal && b.parsedEpNum === null;
+          if (aUnnumberedFinal !== bUnnumberedFinal) return aUnnumberedFinal ? 1 : -1;
+          if (a.parsedEpNum !== null && b.parsedEpNum !== null && a.parsedEpNum !== b.parsedEpNum) {
+            return a.parsedEpNum - b.parsedEpNum;
+          }
+          if (a.parsedEpNum !== null && b.parsedEpNum === null) return -1;
+          if (a.parsedEpNum === null && b.parsedEpNum !== null) return 1;
+          return String(a.publishedAt).localeCompare(String(b.publishedAt));
+        });
+
+        const first = eps[0];
+        let synopsis = cleanSynopsis(first.description);
+        const aiSynopsis = await generateSwahiliSynopsis(env, {
+          title: showTitle,
+          type: "simulizi",
+          creator: creator.name,
+          genre: "",
+          audio: "Swahili",
+          primaryDescription: first.description,
+          tags: first.tags || [],
+          sampleEpisodes: eps.slice(0, 5).map((e) => ({ title: e.title, description: e.description }))
+        });
+        if (aiSynopsis) synopsis = aiSynopsis;
+
+        const usedPerSeason = new Map();
+        const maxPerSeason = new Map();
+        const statements = [
+          env.DB.prepare(
+            `INSERT INTO titles (
+               id, title, type, genre, year, rating, trending, creator, audio, runtime,
+               play_url, poster_url, synopsis, source_url, source_playlist_id, source_kind,
+               auto_sync, sync_season, sync_keyword, last_synced_at, status, updated_at
+             )
+             VALUES (?, ?, 'simulizi', '', ?, '', 0, ?, 'Swahili', '', '', ?, ?, ?, ?, 'channel', 1, ?, '', datetime('now'), 'draft', datetime('now'))`
+          ).bind(
+            slugId,
+            showTitle,
+            first.year,
+            creator.name,
+            first.thumbnail,
+            synopsis,
+            creator.channel_url,
+            uploadsPlaylistId,
+            first.season || 1
+          )
+        ];
+
+        for (const ep of eps) {
+          const s = ep.season || 1;
+          if (!usedPerSeason.has(s)) usedPerSeason.set(s, new Set());
+          const usedSet = usedPerSeason.get(s);
+          let epNum = ep.parsedEpNum;
+          if (!epNum || epNum < 1 || usedSet.has(epNum)) {
+            epNum = ep.isFinal ? (maxPerSeason.get(s) || 0) + 1 : 1;
+            while (usedSet.has(epNum)) epNum++;
+          }
+          usedSet.add(epNum);
+          maxPerSeason.set(s, Math.max(maxPerSeason.get(s) || 0, epNum));
+
+          statements.push(
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO episodes (title_id, season, episode_number, episode_title, duration, play_url, status)
+               VALUES (?, ?, ?, ?, ?, ?, 'published')`
+            ).bind(slugId, s, epNum, ep.title, ep.duration, ep.playUrl)
+          );
+          knownVideoIds.add(ep.videoId);
+        }
+
+        await env.DB.batch(statements);
+        existingSlugs.add(slugId);
+        existingTitles.push({ id: slugId, title: showTitle, type: "simulizi", play_url: "", creator: creator.name });
+        creatorSimulizi++;
+        discoveredSimulizi++;
+      }
+
+      // 2) Create draft Bongo Movies meeting 35m+ & viewCount >= minViews
+      for (const mv of movieCandidates) {
+        const movieTitle = mv.baseTitle && mv.baseTitle.length >= 2 ? mv.baseTitle : mv.title;
+        const slugId = slugifyTitle(movieTitle);
+        if (!slugId) continue;
+
+        const alreadyExists =
+          existingSlugs.has(slugId) ||
+          existingTitles.some(
+            (t) => t.type === "bongo" && (videoMatchesTitle(movieTitle, t.title) || videoMatchesTitle(t.title, movieTitle))
+          );
+        if (alreadyExists) continue;
+
+        let synopsis = cleanSynopsis(mv.description);
+        const aiSynopsis = await generateSwahiliSynopsis(env, {
+          title: movieTitle,
+          type: "bongo",
+          creator: creator.name,
+          genre: "",
+          audio: "Swahili",
+          primaryDescription: mv.description,
+          tags: mv.tags || [],
+          sampleEpisodes: []
+        });
+        if (aiSynopsis) synopsis = aiSynopsis;
+
+        await env.DB.prepare(
+          `INSERT INTO titles (
+             id, title, type, genre, year, rating, trending, creator, audio, runtime,
+             play_url, poster_url, synopsis, source_url, status, updated_at
+           )
+           VALUES (?, ?, 'bongo', '', ?, '', 0, ?, 'Swahili', ?, ?, ?, ?, ?, 'draft', datetime('now'))`
+        ).bind(
+          slugId,
+          movieTitle,
+          mv.year,
+          creator.name,
+          mv.duration,
+          mv.playUrl,
+          mv.thumbnail,
+          synopsis,
+          creator.channel_url
+        ).run();
+
+        existingSlugs.add(slugId);
+        knownVideoIds.add(mv.videoId);
+        existingTitles.push({ id: slugId, title: movieTitle, type: "bongo", play_url: mv.playUrl, creator: creator.name });
+        creatorMovies++;
+        discoveredMovies++;
+      }
+
+      await env.DB.prepare("UPDATE creators SET last_discovered_at = datetime('now') WHERE id = ?")
+        .bind(creator.id)
+        .run();
+
+      results.push({ creator: creator.name, simulizi: creatorSimulizi, movies: creatorMovies });
+    } catch (err) {
+      results.push({ creator: creator.name, simulizi: 0, movies: 0, error: err.message });
+    }
+  }
+
+  return {
+    ok: true,
+    checkedCreators: creators.length,
+    discoveredSimulizi,
+    discoveredMovies,
+    results
+  };
+}
+
+async function handleAdminDiscoverShows(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const summary = await discoverCreatorShows(env, { creatorId: body.creator_id || null });
+  return json(summary, summary.ok ? 200 : 500, request, env);
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -2021,7 +2396,23 @@ export default {
       if (request.method === "DELETE" && path.startsWith("/api/admin/titles/")) {
         if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
         const id = decodeURIComponent(path.slice("/api/admin/titles/".length));
-        await env.DB.prepare("DELETE FROM titles WHERE id = ?").bind(id).run();
+        const titleRow = await env.DB.prepare("SELECT title, play_url FROM titles WHERE id = ?").bind(id).first();
+        const epRows = await env.DB.prepare("SELECT play_url FROM episodes WHERE title_id = ?").bind(id).all();
+        const ignoreStmts = [];
+        const addIgnore = (url) => {
+          const vid = extractYoutubeVideoId(url);
+          if (vid) {
+            ignoreStmts.push(
+              env.DB.prepare(
+                "INSERT OR IGNORE INTO ignored_videos (video_id, title, reason) VALUES (?, ?, 'deleted')"
+              ).bind(vid, titleRow?.title || id)
+            );
+          }
+        };
+        if (titleRow?.play_url) addIgnore(titleRow.play_url);
+        for (const ep of epRows.results || []) addIgnore(ep.play_url);
+        ignoreStmts.push(env.DB.prepare("DELETE FROM titles WHERE id = ?").bind(id));
+        await env.DB.batch(ignoreStmts);
         return json({ ok: true, deleted: id }, 200, request, env);
       }
       if (request.method === "GET" && path === "/api/admin/creators") {
@@ -2048,6 +2439,9 @@ export default {
       if (request.method === "POST" && path === "/api/admin/sync-episodes") {
         return await handleAdminSyncEpisodes(request, env);
       }
+      if (request.method === "POST" && path === "/api/admin/discover-shows") {
+        return await handleAdminDiscoverShows(request, env);
+      }
       if (request.method === "POST" && path === "/api/admin/upload-poster") {
         return await handleAdminUploadPoster(request, env);
       }
@@ -2066,9 +2460,20 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      syncSimuliziEpisodes(env)
-        .then((res) => console.log("Scheduled Simulizi sync:", JSON.stringify(res)))
-        .catch((err) => console.error("Scheduled Simulizi sync error:", err))
+      (async () => {
+        try {
+          const syncRes = await syncSimuliziEpisodes(env);
+          console.log("Scheduled Simulizi sync:", JSON.stringify(syncRes));
+        } catch (err) {
+          console.error("Scheduled Simulizi sync error:", err);
+        }
+        try {
+          const discoverRes = await discoverCreatorShows(env);
+          console.log("Scheduled Creator discovery:", JSON.stringify(discoverRes));
+        } catch (err) {
+          console.error("Scheduled Creator discovery error:", err);
+        }
+      })()
     );
   }
 };
