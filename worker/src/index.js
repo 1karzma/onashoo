@@ -737,7 +737,12 @@ async function handleAdminUpdateUser(request, env, path) {
 
 async function handleAdminListTitles(request, env) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
-  const res = await env.DB.prepare("SELECT * FROM titles ORDER BY updated_at DESC").all();
+  const res = await env.DB.prepare(
+    `SELECT t.*,
+            (SELECT COUNT(*) FROM episodes e WHERE e.title_id = t.id) AS episode_count
+     FROM titles t
+     ORDER BY t.updated_at DESC`
+  ).all();
   return json({ ok: true, titles: res.results || [] }, 200, request, env);
 }
 
@@ -764,7 +769,7 @@ async function handleAdminUpsertTitle(request, env) {
   const sourceUrl = b.source_url !== undefined ? String(b.source_url || "").trim() : (existing?.source_url || "");
   let sourcePlaylistId = existing?.source_playlist_id || "";
   let sourceKind = existing?.source_kind || "";
-  const autoSync = type === "simulizi"
+  const autoSync = type === "simulizi" && status === "published"
     ? (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : (existing?.auto_sync || 0))
     : 0;
   const syncSeason = Math.max(1, Number(b.sync_season ?? existing?.sync_season) || 1);
@@ -1736,7 +1741,8 @@ async function handleAdminImportYoutube(request, env) {
     ? Math.max(...episodes.map((e) => e.season || 1))
     : defaultSeason;
   const importedHasFinale = episodes.some((e) => e.isFinal && (e.season || 1) === latestImportedSeason);
-  const initialAutoSync = type === "simulizi" && syncPlaylistId && !importedHasFinale ? 1 : 0;
+  const initialAutoSync =
+    targetStatus === "published" && type === "simulizi" && syncPlaylistId && !importedHasFinale ? 1 : 0;
 
   // Publish or save as draft to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
   const statements = [
@@ -1761,7 +1767,11 @@ async function handleAdminImportYoutube(request, env) {
          source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE titles.source_url END,
          source_playlist_id = CASE WHEN excluded.source_playlist_id != '' THEN excluded.source_playlist_id ELSE titles.source_playlist_id END,
          source_kind = CASE WHEN excluded.source_kind != '' THEN excluded.source_kind ELSE titles.source_kind END,
-         auto_sync = CASE WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN excluded.auto_sync ELSE titles.auto_sync END,
+         auto_sync = CASE
+           WHEN (CASE WHEN titles.status = 'published' AND excluded.status = 'draft' THEN 'published' ELSE excluded.status END) != 'published' THEN 0
+           WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN excluded.auto_sync
+           ELSE titles.auto_sync
+         END,
          sync_season = excluded.sync_season,
          last_synced_at = datetime('now'),
          status = CASE WHEN titles.status = 'published' AND excluded.status = 'draft' THEN 'published' ELSE excluded.status END,
@@ -1925,7 +1935,7 @@ async function syncSimuliziEpisodes(env, opts = {}) {
     : env.DB.prepare(
         `SELECT id, title, source_url, source_playlist_id, source_kind, auto_sync, sync_season, sync_keyword, created_at, updated_at
          FROM titles
-         WHERE type = 'simulizi' AND status IN ('published', 'draft') AND auto_sync = 1
+         WHERE type = 'simulizi' AND status = 'published' AND auto_sync = 1
            AND (source_playlist_id != '' OR source_url != '')`
       );
 
@@ -2215,7 +2225,7 @@ async function discoverCreatorShows(env, opts = {}) {
 
   const [creatorsRes, titlesRes, episodesRes, ignoredRes] = await Promise.all([
     creatorsQuery.all(),
-    env.DB.prepare("SELECT id, title, type, play_url, creator, auto_sync FROM titles").all(),
+    env.DB.prepare("SELECT id, title, type, play_url, creator, auto_sync, status FROM titles").all(),
     env.DB.prepare("SELECT title_id, season, episode_number, play_url FROM episodes").all(),
     env.DB.prepare("SELECT video_id FROM ignored_videos").all()
   ]);
@@ -2341,8 +2351,8 @@ async function discoverCreatorShows(env, opts = {}) {
         );
 
         if (existingMatch) {
-          // If auto_sync was previously stopped (e.g. after Season 1 finale) and Season 2+ appears, revive it
-          if (Number(existingMatch.auto_sync) === 0) {
+          // If auto_sync was previously stopped (e.g. after Season 1 finale) and Season 2+ appears, revive it (published titles only)
+          if (existingMatch.status === "published" && Number(existingMatch.auto_sync) === 0) {
             const prevMaxSeason = maxSeasonByTitleId.get(existingMatch.id) || 1;
             const nextSeasonEps = freshVideos.filter((v) => (Number(v.season) || 1) > prevMaxSeason);
             if (nextSeasonEps.length > 0) {
@@ -2511,7 +2521,7 @@ async function discoverCreatorShows(env, opts = {}) {
             synopsis,
             creator.channel_url,
             uploadsPlaylistId,
-            discoveredEnded ? 0 : 1,
+            0,
             first.season || 1
           )
         ];
@@ -2627,8 +2637,125 @@ async function handleAdminDiscoverShows(request, env) {
 }
 
 /* ==========================================================================
-   Trending Niche Videos & New Creator Discovery (Manual Refresh + D1 Cache)
+   On-Demand Swahili Synopsis Generation from Drafted Episodes
    ========================================================================== */
+
+async function handleAdminGenerateSynopsis(request, env) {
+  if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const titleId = String(body.title_id || "").trim();
+  if (!titleId) {
+    return json({ ok: false, error: "title_id is required" }, 400, request, env);
+  }
+
+  const titleRow = await env.DB.prepare(
+    "SELECT id, title, type, creator, genre, play_url FROM titles WHERE id = ?"
+  ).bind(titleId).first();
+
+  const epRes = await env.DB.prepare(
+    `SELECT season, episode_number, episode_title, play_url
+     FROM episodes
+     WHERE title_id = ?
+     ORDER BY season ASC, episode_number ASC
+     LIMIT 10`
+  ).bind(titleId).all();
+  const episodes = epRes.results || [];
+
+  const title = String(body.title || titleRow?.title || "").trim();
+  const type = (body.type || titleRow?.type) === "simulizi" ? "simulizi" : "bongo";
+  const creator = String(body.creator ?? titleRow?.creator ?? "").trim();
+  const genre = String(body.genre ?? titleRow?.genre ?? "").trim();
+  const playUrl = String(body.play_url ?? titleRow?.play_url ?? "").trim();
+
+  if (!title) {
+    return json({ ok: false, error: "Title is required to generate a synopsis." }, 400, request, env);
+  }
+  if (type === "simulizi" && episodes.length === 0) {
+    return json({ ok: false, error: "Draft at least one episode before auto-generating a synopsis." }, 400, request, env);
+  }
+
+  // Optionally enrich with YouTube descriptions/tags (1 quota unit) if API key is configured
+  const videoDetailById = new Map();
+  const apiKey = (env.YOUTUBE_API_KEY || "").trim();
+  if (apiKey) {
+    const candidateUrls = episodes.length > 0
+      ? episodes.slice(0, 5).map((ep) => ep.play_url)
+      : (playUrl ? [playUrl] : []);
+    const videoIds = Array.from(
+      new Set(candidateUrls.map((u) => extractYoutubeVideoId(u)).filter(Boolean))
+    );
+    if (videoIds.length > 0) {
+      try {
+        const details = await fetchVideoDetailsBatch(videoIds, apiKey);
+        for (const d of details) {
+          if (d.videoId) videoDetailById.set(d.videoId, d);
+        }
+      } catch (err) {
+        console.error("YouTube enrichment for synopsis generation failed:", err);
+      }
+    }
+  }
+
+  const sampleEpisodes = episodes.slice(0, 6).map((ep) => {
+    const vid = extractYoutubeVideoId(ep.play_url);
+    const yt = vid ? videoDetailById.get(vid) : null;
+    return {
+      title: ep.episode_title || `S${ep.season} E${ep.episode_number}`,
+      description: yt?.description || ""
+    };
+  });
+
+  const firstVideoDetail = videoDetailById.values().next().value || null;
+  const primaryDescription = firstVideoDetail?.description || "";
+  const tags = firstVideoDetail?.tags || [];
+
+  const aiSynopsis = await generateSwahiliSynopsis(env, {
+    title,
+    type,
+    creator,
+    genre,
+    primaryDescription,
+    tags,
+    sampleEpisodes
+  });
+
+  const finalSynopsis = aiSynopsis || cleanSynopsis(primaryDescription);
+  if (!finalSynopsis) {
+    return json(
+      { ok: false, error: "Could not generate synopsis automatically right now. Please try again." },
+      502,
+      request,
+      env
+    );
+  }
+
+  return json(
+    {
+      ok: true,
+      synopsis: finalSynopsis,
+      source: aiSynopsis ? "ai" : "youtube",
+      episodeCount: episodes.length
+    },
+    200,
+    request,
+    env
+  );
+}
+
+/* ==========================================================================
+   Trending Niche Videos & New Creator Discovery (Manual Refresh + D1 Cache)
+   Fixed parameters: Last 30 days · 1K+ views/day · New creators only
+   ========================================================================== */
+
+const TRENDING_CACHE_KEY = "all:30";
+const TRENDING_DAYS = 30;
+const TRENDING_MIN_VIEWS_PER_DAY = 1000;
 
 function normalizeChannelUrlKey(rawUrl) {
   const s = String(rawUrl || "").trim().toLowerCase();
@@ -2673,18 +2800,15 @@ async function annotateTrendingWithSavedCreators(env, items) {
   });
 }
 
-async function handleAdminGetTrending(request, env, url) {
+async function handleAdminGetTrending(request, env) {
   if (!requireAdmin(request, env)) return json({ ok: false, error: "Forbidden" }, 403, request, env);
-  const niche = url.searchParams.get("niche") === "bongo" ? "bongo" : "simulizi";
-  const days = Number(url.searchParams.get("days")) === 30 ? 30 : 7;
-  const cacheKey = `${niche}:${days}`;
 
   const row = await env.DB.prepare(
     "SELECT items_json, fetched_at FROM trending_cache WHERE cache_key = ?"
-  ).bind(cacheKey).first();
+  ).bind(TRENDING_CACHE_KEY).first();
 
   if (!row) {
-    return json({ ok: true, niche, days, fetchedAt: null, items: [] }, 200, request, env);
+    return json({ ok: true, fetchedAt: null, items: [] }, 200, request, env);
   }
 
   let parsed = [];
@@ -2696,8 +2820,12 @@ async function handleAdminGetTrending(request, env, url) {
   }
 
   const annotated = await annotateTrendingWithSavedCreators(env, parsed);
+  const filtered = annotated
+    .filter((it) => !it.isSavedCreator && (Number(it.viewsPerDay) || 0) >= TRENDING_MIN_VIEWS_PER_DAY)
+    .sort((a, b) => (b.viewsPerDay || 0) - (a.viewsPerDay || 0) || (b.viewCount || 0) - (a.viewCount || 0));
+
   return json(
-    { ok: true, niche, days, fetchedAt: row.fetched_at || null, items: annotated },
+    { ok: true, fetchedAt: row.fetched_at || null, items: filtered },
     200,
     request,
     env
@@ -2716,63 +2844,72 @@ async function handleAdminRefreshTrending(request, env) {
     );
   }
 
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
+  const publishedAfter = new Date(Date.now() - TRENDING_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
-  const niche = body.niche === "bongo" ? "bongo" : "simulizi";
-  const days = Number(body.days) === 30 ? 30 : 7;
-  const cacheKey = `${niche}:${days}`;
+  const [simuliziRes, bongoRes] = await Promise.all([
+    ytApiFetch(
+      "search",
+      {
+        part: "snippet",
+        type: "video",
+        q: "simulizi mpya | simulizi sehemu",
+        order: "viewCount",
+        regionCode: "TZ",
+        relevanceLanguage: "sw",
+        publishedAfter,
+        maxResults: 50
+      },
+      apiKey
+    ),
+    ytApiFetch(
+      "search",
+      {
+        part: "snippet",
+        type: "video",
+        q: "bongo movie | swahili movie full",
+        videoDuration: "long",
+        order: "viewCount",
+        regionCode: "TZ",
+        relevanceLanguage: "sw",
+        publishedAfter,
+        maxResults: 50
+      },
+      apiKey
+    )
+  ]);
 
-  const publishedAfter = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-  const searchParams =
-    niche === "bongo"
-      ? {
-          part: "snippet",
-          type: "video",
-          q: "bongo movie | swahili movie full",
-          videoDuration: "long",
-          order: "viewCount",
-          regionCode: "TZ",
-          relevanceLanguage: "sw",
-          publishedAfter,
-          maxResults: 50
-        }
-      : {
-          part: "snippet",
-          type: "video",
-          q: "simulizi mpya | simulizi sehemu",
-          order: "viewCount",
-          regionCode: "TZ",
-          relevanceLanguage: "sw",
-          publishedAfter,
-          maxResults: 50
-        };
-
-  const searchRes = await ytApiFetch("search", searchParams, apiKey);
-  const videoIds = [];
-  const seenIds = new Set();
-  for (const it of searchRes.items || []) {
+  const videoNicheMap = new Map();
+  for (const it of bongoRes.items || []) {
     const vid = it.id?.videoId;
-    if (vid && !seenIds.has(vid)) {
-      seenIds.add(vid);
-      videoIds.push(vid);
-    }
+    if (vid && !videoNicheMap.has(vid)) videoNicheMap.set(vid, "bongo");
+  }
+  for (const it of simuliziRes.items || []) {
+    const vid = it.id?.videoId;
+    if (vid && !videoNicheMap.has(vid)) videoNicheMap.set(vid, "simulizi");
   }
 
+  const videoIds = Array.from(videoNicheMap.keys());
   let items = [];
+
   if (videoIds.length > 0) {
     const details = await fetchVideoDetailsBatch(videoIds, apiKey);
-    const minDurationSec = niche === "bongo" ? MIN_DISCOVER_MOVIE_SECONDS : 180;
+    const nowMs = Date.now();
 
-    const filtered = details.filter((v) => {
-      if (isLikelyNonEpisode(v, true)) return false;
-      if (v.durationSeconds > 0 && v.durationSeconds < minDurationSec) return false;
-      return true;
-    });
+    const filtered = details
+      .map((v) => {
+        const niche = videoNicheMap.get(v.videoId) || "simulizi";
+        const pubMs = Date.parse(v.publishedAt || "");
+        const ageDays = Number.isNaN(pubMs) ? 1 : Math.max(1, (nowMs - pubMs) / (24 * 60 * 60 * 1000));
+        const viewsPerDay = Math.round((v.viewCount || 0) / ageDays);
+        return { ...v, niche, viewsPerDay };
+      })
+      .filter((v) => {
+        if (isLikelyNonEpisode(v, true)) return false;
+        const minDurationSec = v.niche === "bongo" ? MIN_DISCOVER_MOVIE_SECONDS : 180;
+        if (v.durationSeconds > 0 && v.durationSeconds < minDurationSec) return false;
+        if (v.viewsPerDay < TRENDING_MIN_VIEWS_PER_DAY) return false;
+        return true;
+      });
 
     const uniqueChannelIds = Array.from(
       new Set(filtered.map((v) => v.channelId).filter(Boolean))
@@ -2799,39 +2936,39 @@ async function handleAdminRefreshTrending(request, env) {
       }
     }
 
-    const nowMs = Date.now();
-    items = filtered
-      .map((v) => {
-        const ch = channelMap.get(v.channelId) || {
-          channelUrl: v.channelId ? `https://www.youtube.com/channel/${v.channelId}` : "",
-          subscriberCount: 0,
-          uploadsPlaylistId: ""
-        };
-        const pubMs = Date.parse(v.publishedAt || "");
-        const ageDays = Number.isNaN(pubMs) ? 1 : Math.max(1, (nowMs - pubMs) / (24 * 60 * 60 * 1000));
-        const viewsPerDay = Math.round((v.viewCount || 0) / ageDays);
-        const suggestedTitle = extractBaseShowTitle(v.title) || v.title;
+    const candidates = filtered.map((v) => {
+      const ch = channelMap.get(v.channelId) || {
+        channelUrl: v.channelId ? `https://www.youtube.com/channel/${v.channelId}` : "",
+        subscriberCount: 0,
+        uploadsPlaylistId: ""
+      };
+      const suggestedTitle = extractBaseShowTitle(v.title) || v.title;
 
-        return {
-          videoId: v.videoId,
-          title: v.title,
-          suggestedTitle,
-          playUrl: v.playUrl,
-          thumbnail: v.thumbnail,
-          duration: v.duration,
-          durationSeconds: v.durationSeconds,
-          viewCount: v.viewCount || 0,
-          viewsPerDay,
-          publishedAt: v.publishedAt || "",
-          channelId: v.channelId || "",
-          channelTitle: v.channelTitle || "",
-          channelUrl: ch.channelUrl,
-          subscriberCount: ch.subscriberCount,
-          uploadsPlaylistId: ch.uploadsPlaylistId
-        };
-      })
-      .sort((a, b) => b.viewCount - a.viewCount)
-      .slice(0, 35);
+      return {
+        videoId: v.videoId,
+        niche: v.niche,
+        title: v.title,
+        suggestedTitle,
+        playUrl: v.playUrl,
+        thumbnail: v.thumbnail,
+        duration: v.duration,
+        durationSeconds: v.durationSeconds,
+        viewCount: v.viewCount || 0,
+        viewsPerDay: v.viewsPerDay,
+        publishedAt: v.publishedAt || "",
+        channelId: v.channelId || "",
+        channelTitle: v.channelTitle || "",
+        channelUrl: ch.channelUrl,
+        subscriberCount: ch.subscriberCount,
+        uploadsPlaylistId: ch.uploadsPlaylistId
+      };
+    });
+
+    const annotatedAll = await annotateTrendingWithSavedCreators(env, candidates);
+    items = annotatedAll
+      .filter((it) => !it.isSavedCreator)
+      .sort((a, b) => (b.viewsPerDay || 0) - (a.viewsPerDay || 0) || (b.viewCount || 0) - (a.viewCount || 0))
+      .slice(0, 50);
   }
 
   const fetchedAt = new Date().toISOString();
@@ -2841,11 +2978,10 @@ async function handleAdminRefreshTrending(request, env) {
      ON CONFLICT(cache_key) DO UPDATE SET
        items_json = excluded.items_json,
        fetched_at = excluded.fetched_at`
-  ).bind(cacheKey, niche, days, JSON.stringify(items), fetchedAt).run();
+  ).bind(TRENDING_CACHE_KEY, "all", TRENDING_DAYS, JSON.stringify(items), fetchedAt).run();
 
-  const annotated = await annotateTrendingWithSavedCreators(env, items);
   return json(
-    { ok: true, niche, days, fetchedAt, items: annotated },
+    { ok: true, fetchedAt, items },
     200,
     request,
     env
@@ -2951,10 +3087,13 @@ export default {
         return await handleAdminDiscoverShows(request, env);
       }
       if (request.method === "GET" && path === "/api/admin/trending") {
-        return await handleAdminGetTrending(request, env, url);
+        return await handleAdminGetTrending(request, env);
       }
       if (request.method === "POST" && path === "/api/admin/trending/refresh") {
         return await handleAdminRefreshTrending(request, env);
+      }
+      if (request.method === "POST" && path === "/api/admin/generate-synopsis") {
+        return await handleAdminGenerateSynopsis(request, env);
       }
       if (request.method === "POST" && path === "/api/admin/upload-poster") {
         return await handleAdminUploadPoster(request, env);

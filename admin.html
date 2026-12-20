@@ -617,26 +617,9 @@
           <div class="card-header">
             <div>
               <div class="card-title">Trending on YouTube (<span id="trending-count">0</span>)</div>
-              <div class="card-sub" id="trending-sub">Cached in D1 · Click Refresh Trending to fetch latest Simulizi &amp; Bongo Movie breakouts</div>
+              <div class="card-sub" id="trending-sub">Click Refresh Trending to load results</div>
             </div>
             <div class="toolbar">
-              <select id="trending-niche" class="select">
-                <option value="simulizi">Simulizi</option>
-                <option value="bongo">Bongo Movies (35m+)</option>
-              </select>
-              <select id="trending-days" class="select">
-                <option value="7">Last 7 Days</option>
-                <option value="30">Last 30 Days</option>
-              </select>
-              <select id="trending-sort" class="select">
-                <option value="views">Sort: Most Views</option>
-                <option value="velocity">Sort: Views / Day</option>
-                <option value="smallest">Sort: Rising / Smallest Channels</option>
-              </select>
-              <label style="display:flex; align-items:center; gap:6px; font-size:0.84rem; color:var(--muted); cursor:pointer; white-space:nowrap;">
-                <input id="trending-new-only" type="checkbox" />
-                <span>New Creators Only</span>
-              </label>
               <button id="trending-refresh-btn" class="btn btn-primary">↻ Refresh Trending</button>
             </div>
           </div>
@@ -791,14 +774,17 @@
             </div>
           </div>
           <div class="field form-full">
-            <label for="f-synopsis">Synopsis</label>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+              <label for="f-synopsis" style="margin:0;">Synopsis</label>
+              <button type="button" id="f-gen-synopsis-btn" class="btn btn-ghost btn-sm hidden">✨ Auto-Generate</button>
+            </div>
             <textarea id="f-synopsis" class="textarea" placeholder="Short description..."></textarea>
           </div>
           <div id="f-sync-section" class="form-full hidden" style="border-top: 1px solid var(--border); padding-top: 14px; margin-top: 4px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
             <div class="field form-full" style="margin:0;">
               <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
                 <input id="f-auto-sync" type="checkbox" />
-                <span>Auto-sync new episodes from YouTube every 12 hours</span>
+                <span>Auto-sync new episodes from YouTube every 12 hours <span id="f-auto-sync-note" style="color:var(--muted); font-size:0.78rem;"></span></span>
               </label>
             </div>
             <div class="field form-full" style="margin:0;">
@@ -1490,7 +1476,7 @@
                   <strong>${esc(t.title)}</strong>
                   <div style="font-size:0.76rem;color:var(--muted); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                     <span>${esc(t.id)}</span>
-                    ${t.type === "simulizi" && Number(t.auto_sync) === 1 ? `<span class="pill pill-published" style="font-size:0.68rem; padding:1px 6px;">Auto-Sync 12h</span>` : ""}
+                    ${t.type === "simulizi" && t.status === "published" && Number(t.auto_sync) === 1 ? `<span class="pill pill-published" style="font-size:0.68rem; padding:1px 6px;">Auto-Sync 12h</span>` : ""}
                   </div>
                 </td>
                 <td><span class="pill ${t.type === "simulizi" ? "pill-simulizi" : "pill-bongo"}">${t.type === "simulizi" ? "Simulizi" : "Bongo"}</span></td>
@@ -1511,6 +1497,14 @@
                 .join("");
       }
 
+      function syncAutoSyncCheckboxUi() {
+        const isPublished = $("f-status").value === "published";
+        $("f-auto-sync").disabled = !isPublished;
+        if (!isPublished) $("f-auto-sync").checked = false;
+        const note = $("f-auto-sync-note");
+        if (note) note.textContent = isPublished ? "" : "(Published titles only)";
+      }
+
       function openTitleModal(item) {
         editingId = item ? item.id : null;
         $("title-modal-heading").textContent = item ? "Edit Title" : "Add New Title";
@@ -1528,11 +1522,14 @@
         $("f-play-url").value = item ? item.play_url || "" : "";
         $("f-poster-url").value = item ? item.poster_url || "" : "";
         $("f-synopsis").value = item ? item.synopsis || "" : "";
-        $("f-auto-sync").checked = item ? Number(item.auto_sync) === 1 : false;
+        $("f-auto-sync").checked = item && item.status === "published" ? Number(item.auto_sync) === 1 : false;
         $("f-source-url").value = item ? item.source_url || "" : "";
         $("f-sync-keyword").value = item ? item.sync_keyword || "" : "";
         $("f-sync-season").value = item ? item.sync_season || 1 : 1;
         $("f-sync-section").classList.toggle("hidden", $("f-type").value !== "simulizi");
+        syncAutoSyncCheckboxUi();
+        const hasDraftedEpisodes = Boolean(item && Number(item.episode_count) > 0);
+        $("f-gen-synopsis-btn").classList.toggle("hidden", !hasDraftedEpisodes);
         $("title-modal").classList.remove("hidden");
       }
 
@@ -1547,6 +1544,8 @@
       async function loadEpisodes(titleId) {
         const res = await apiFetch("/api/admin/episodes?title_id=" + encodeURIComponent(titleId));
         const eps = res.episodes || [];
+        const titleObj = titlesData.find((t) => t.id === titleId);
+        if (titleObj) titleObj.episode_count = eps.length;
         $("ep-tbody").innerHTML =
           eps.length === 0
             ? `<tr><td colspan="4" class="empty">No episodes yet. Add one above.</td></tr>`
@@ -1668,7 +1667,7 @@
       $("cancel-title-modal").addEventListener("click", () => $("title-modal").classList.add("hidden"));
       $("close-ep-modal").addEventListener("click", () => $("ep-modal").classList.add("hidden"));
 
-      // Trending Niche Tab (Manual Refresh + D1 Cache)
+      // Trending Tab (Manual Refresh + D1 Cache)
       let trendingData = [];
       let trendingFetchedAt = null;
 
@@ -1682,38 +1681,22 @@
       function renderTrending() {
         const tbody = $("trending-tbody");
         if (!tbody) return;
-        const niche = $("trending-niche").value;
-        const days = Number($("trending-days").value) || 7;
-        const sortBy = $("trending-sort").value;
-        const newOnly = $("trending-new-only").checked;
 
         $("trending-sub").textContent = trendingFetchedAt
-          ? `Last updated: ${formatTrendingTime(trendingFetchedAt)} · Cached in D1 (0 YouTube quota until you click Refresh)`
-          : `No cached results for ${niche === "bongo" ? "Bongo Movies" : "Simulizi"} (${days}d) yet — click "Refresh Trending" to fetch`;
+          ? `Last updated: ${formatTrendingTime(trendingFetchedAt)}`
+          : 'Click "↻ Refresh Trending" to load results';
 
-        let list = [...trendingData];
-        if (newOnly) list = list.filter((it) => !it.isSavedCreator);
-
-        if (sortBy === "velocity") {
-          list.sort((a, b) => (b.viewsPerDay || 0) - (a.viewsPerDay || 0));
-        } else if (sortBy === "smallest") {
-          list.sort((a, b) => {
-            const sa = a.subscriberCount > 0 ? a.subscriberCount : Number.MAX_SAFE_INTEGER;
-            const sb = b.subscriberCount > 0 ? b.subscriberCount : Number.MAX_SAFE_INTEGER;
-            if (sa !== sb) return sa - sb;
-            return (b.viewCount || 0) - (a.viewCount || 0);
-          });
-        } else {
-          list.sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0));
-        }
+        const list = trendingData
+          .filter((it) => !it.isSavedCreator)
+          .sort((a, b) => (b.viewsPerDay || 0) - (a.viewsPerDay || 0) || (b.viewCount || 0) - (a.viewCount || 0));
 
         $("trending-count").textContent = list.length;
 
         if (list.length === 0) {
           tbody.innerHTML = `<tr><td colspan="6" class="empty">${
-            trendingData.length === 0
-              ? 'No cached trending videos yet. Click "↻ Refresh Trending" to scan YouTube.'
-              : "No matching trending videos (try unchecking New Creators Only)."
+            trendingFetchedAt
+              ? "No matching trending videos found."
+              : 'No cached results yet. Click "↻ Refresh Trending" to scan YouTube.'
           }</td></tr>`;
           return;
         }
@@ -1721,6 +1704,7 @@
         tbody.innerHTML = list
           .map((v) => {
             const subsLabel = v.subscriberCount > 0 ? `${formatCompactViews(v.subscriberCount)} subs` : "Subs hidden";
+            const formatLabel = v.niche === "bongo" ? "Bongo Movie" : "Simulizi";
             return `
             <tr>
               <td style="min-width:260px; max-width:360px;">
@@ -1728,7 +1712,7 @@
                   ${v.thumbnail ? `<img src="${esc(v.thumbnail)}" alt="" style="width:72px; height:42px; object-fit:cover; border-radius:6px; flex-shrink:0; background:var(--bg);" />` : ""}
                   <div style="min-width:0;">
                     <div style="font-weight:600; font-size:0.86rem; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${esc(v.title)}</div>
-                    <div style="font-size:0.75rem; color:var(--muted); margin-top:2px;">${esc(v.duration || "—")}</div>
+                    <div style="font-size:0.75rem; color:var(--muted); margin-top:2px;">${esc(formatLabel)} · ${esc(v.duration || "—")}</div>
                   </div>
                 </div>
               </td>
@@ -1737,9 +1721,6 @@
                   <a href="${esc(v.channelUrl || v.playUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--text); font-weight:600; text-decoration:none;">
                     ${esc(v.channelTitle || "Unknown")} ↗
                   </a>
-                  ${v.isSavedCreator
-                    ? `<span class="pill pill-published" style="font-size:0.68rem; padding:1px 6px;">Saved</span>`
-                    : `<span class="pill pill-simulizi" style="font-size:0.68rem; padding:1px 6px;">New Creator</span>`}
                 </div>
                 <div style="font-size:0.75rem; color:var(--muted); margin-top:2px;">${esc(subsLabel)}</div>
               </td>
@@ -1747,7 +1728,7 @@
               <td class="num" style="color:var(--muted);">${formatCompactViews(v.viewsPerDay)}/d</td>
               <td style="white-space:nowrap; color:var(--muted); font-size:0.82rem;">${formatDateShort(v.publishedAt)}</td>
               <td class="num" style="white-space:nowrap;">
-                ${!v.isSavedCreator ? `<button class="btn btn-primary btn-sm" data-save-trending-creator="${esc(v.videoId)}">+ Save Creator</button>` : ""}
+                <button class="btn btn-primary btn-sm" data-save-trending-creator="${esc(v.videoId)}">+ Save Creator</button>
                 <button class="btn btn-ghost btn-sm" data-import-trending="${esc(v.videoId)}">▶ Import</button>
                 <a class="btn btn-ghost btn-sm" href="${esc(v.playUrl)}" target="_blank" rel="noopener noreferrer">Watch ↗</a>
               </td>
@@ -1757,12 +1738,8 @@
       }
 
       async function loadTrendingCache() {
-        const niche = $("trending-niche").value;
-        const days = Number($("trending-days").value) || 7;
         try {
-          const res = await apiFetch(
-            `/api/admin/trending?niche=${encodeURIComponent(niche)}&days=${encodeURIComponent(days)}`
-          );
+          const res = await apiFetch("/api/admin/trending");
           trendingData = res.items || [];
           trendingFetchedAt = res.fetchedAt || null;
           renderTrending();
@@ -1771,27 +1748,20 @@
         }
       }
 
-      $("trending-niche").addEventListener("change", loadTrendingCache);
-      $("trending-days").addEventListener("change", loadTrendingCache);
-      $("trending-sort").addEventListener("change", renderTrending);
-      $("trending-new-only").addEventListener("change", renderTrending);
-
       $("trending-refresh-btn").addEventListener("click", async () => {
         const btn = $("trending-refresh-btn");
         const orig = btn.textContent;
         btn.disabled = true;
         btn.textContent = "Fetching...";
         try {
-          const niche = $("trending-niche").value;
-          const days = Number($("trending-days").value) || 7;
           const res = await apiFetch("/api/admin/trending/refresh", {
             method: "POST",
-            body: JSON.stringify({ niche, days })
+            body: JSON.stringify({})
           });
           trendingData = res.items || [];
           trendingFetchedAt = res.fetchedAt || null;
           renderTrending();
-          showToast(`Loaded ${trendingData.length} trending ${niche === "bongo" ? "Bongo Movies" : "Simulizi"} videos`);
+          showToast(`Loaded ${trendingData.length} trending video${trendingData.length === 1 ? "" : "s"}`);
         } catch (err) {
           showToast("Trending refresh failed: " + err.message);
         } finally {
@@ -1810,7 +1780,7 @@
           saveBtn.disabled = true;
           saveBtn.textContent = "Saving...";
           try {
-            const niche = $("trending-niche").value;
+            const niche = item.niche === "bongo" ? "bongo" : "simulizi";
             await apiFetch("/api/admin/creators", {
               method: "POST",
               body: JSON.stringify({
@@ -1842,7 +1812,7 @@
           const vid = importBtn.dataset.importTrending;
           const item = trendingData.find((x) => x.videoId === vid);
           if (!item) return;
-          const niche = $("trending-niche").value;
+          const niche = item.niche === "bongo" ? "bongo" : "simulizi";
           openYtImportForCreator(null);
           $("yt-url").value = niche === "bongo" ? item.playUrl : (item.channelUrl || item.playUrl);
           $("yt-creator").value = item.channelTitle || "";
@@ -2193,6 +2163,37 @@
         }
       });
 
+      $("f-status").addEventListener("change", syncAutoSyncCheckboxUi);
+
+      $("f-gen-synopsis-btn").addEventListener("click", async () => {
+        if (!editingId) return;
+        const btn = $("f-gen-synopsis-btn");
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Generating...";
+        try {
+          const res = await apiFetch("/api/admin/generate-synopsis", {
+            method: "POST",
+            body: JSON.stringify({
+              title_id: editingId,
+              title: $("f-title").value.trim(),
+              type: $("f-type").value,
+              creator: $("f-creator").value.trim(),
+              genre: $("f-genre").value.trim(),
+              play_url: $("f-play-url").value.trim()
+            })
+          });
+          $("f-synopsis").value = res.synopsis || "";
+          const epNote = res.episodeCount ? ` from ${res.episodeCount} episode${res.episodeCount === 1 ? "" : "s"}` : "";
+          showToast(`Synopsis generated${epNote} — click Save Title to keep it`);
+        } catch (err) {
+          showToast("Auto-generate failed: " + err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+
       $("title-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         $("save-title-btn").disabled = true;
@@ -2213,7 +2214,7 @@
               play_url: $("f-play-url").value.trim(),
               poster_url: $("f-poster-url").value.trim(),
               synopsis: $("f-synopsis").value.trim(),
-              auto_sync: $("f-type").value === "simulizi" ? $("f-auto-sync").checked : false,
+              auto_sync: $("f-type").value === "simulizi" && $("f-status").value === "published" ? $("f-auto-sync").checked : false,
               source_url: $("f-type").value === "simulizi" ? $("f-source-url").value.trim() : "",
               sync_keyword: $("f-type").value === "simulizi" ? $("f-sync-keyword").value.trim() : "",
               sync_season: $("f-type").value === "simulizi" ? (Number($("f-sync-season").value) || 1) : 1
