@@ -890,6 +890,75 @@ function cleanSynopsis(desc) {
   return joined.length > 320 ? joined.slice(0, 317).trimEnd() + "..." : joined;
 }
 
+async function generateSwahiliSynopsis(env, ctx) {
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return null;
+  }
+
+  const formatLabel = ctx.type === "simulizi" ? "Simulizi ya vipindi (Series)" : "Filamu ya Bongo Movie";
+  const cleanedDesc = cleanSynopsis(ctx.primaryDescription);
+  const tagsText = Array.isArray(ctx.tags) && ctx.tags.length > 0 ? ctx.tags.slice(0, 12).join(", ") : "";
+  const epLines = Array.isArray(ctx.sampleEpisodes) && ctx.sampleEpisodes.length > 0
+    ? ctx.sampleEpisodes
+        .slice(0, 5)
+        .map((ep, i) => {
+          const epDesc = cleanSynopsis(ep.description || "");
+          return `${i + 1}. ${ep.title}${epDesc ? ` — ${epDesc.slice(0, 140)}` : ""}`;
+        })
+        .join("\n")
+    : "";
+
+  const metadataLines = [
+    `Kichwa: ${ctx.title}`,
+    `Aina: ${formatLabel}`,
+    ctx.creator ? `Mwandaaji / Mtayarishaji: ${ctx.creator}` : "",
+    ctx.genre ? `Mtindo (Genre): ${ctx.genre}` : "",
+    tagsText ? `Lebo (Tags): ${tagsText}` : "",
+    cleanedDesc ? `Maelezo ya YouTube: ${cleanedDesc}` : "",
+    epLines ? `Sampuli ya Vipindi:\n${epLines}` : ""
+  ].filter(Boolean);
+
+  const systemPrompt =
+    "Wewe ni mhariri wa maudhui wa jukwaa la kutazama filamu na simulizi la Onashoo. " +
+    "Andika muhtasari mfupi na wa kuvutia (synopsis) kwa KISWAHILI fasaha na cha asili, kama maelezo ya Netflix au Showmax. " +
+    "Kanuni:\n" +
+    "- Andika sentensi 2 hadi 3 fupi (chini ya herufi 320), bila kutoa siri za mwisho (spoiler-free).\n" +
+    "- Tumia taarifa ulizopewa pekee; usibuni majina ya waigizaji au matukio yasiyopo kwenye taarifa.\n" +
+    "- Puuza matangazo ya YouTube kama subscribe, namba za simu, viungo (links), au salamu.\n" +
+    "- Ikiwa maelezo ya YouTube ni machache au hayapo, andika muhtasari wa kuvutia unaoendana na kichwa, aina, na mtindo wa kazi hiyo.\n" +
+    "- Rudisha maandishi ya muhtasari pekee bila kichwa, alama za nukuu, au neno 'Muhtasari:'.";
+
+  const userPrompt = `Tafadhali andika muhtasari wa Kiswahili kwa kazi hii:\n\n${metadataLines.join("\n")}`;
+
+  try {
+    const aiRes = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      max_tokens: 180,
+      temperature: 0.4
+    });
+
+    const rawText =
+      typeof aiRes === "string"
+        ? aiRes
+        : aiRes?.response || aiRes?.choices?.[0]?.message?.content || "";
+
+    const cleaned = String(rawText)
+      .replace(/^\s*(?:muhtasari|synopsis)\s*:\s*/i, "")
+      .replace(/^["'“”]+|["'“”]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!cleaned || cleaned.length < 20) return null;
+    return cleaned.length > 360 ? cleaned.slice(0, 357).trimEnd() + "..." : cleaned;
+  } catch (err) {
+    console.error("Workers AI synopsis generation failed:", err);
+    return null;
+  }
+}
+
 function parseEpisodeNumbers(videoTitle, defaultSeason = 1) {
   const t = String(videoTitle || "");
   const seasonMatch = t.match(/\b(?:season|msimu|s)\s*0*(\d{1,2})\b/i);
@@ -1056,6 +1125,7 @@ async function fetchVideoDetailsBatch(videoIds, apiKey) {
         videoId: v.id,
         title: v.snippet?.title || "",
         description: v.snippet?.description || "",
+        tags: Array.isArray(v.snippet?.tags) ? v.snippet.tags.slice(0, 15) : [],
         channelTitle: v.snippet?.channelTitle || "",
         publishedAt: v.snippet?.publishedAt || "",
         year: Number(String(v.snippet?.publishedAt || "").slice(0, 4)) || new Date().getFullYear(),
@@ -1197,6 +1267,7 @@ async function handleAdminImportYoutube(request, env) {
   const genre = String(b.genre || "").trim();
   const audio = VALID_AUDIO.has(b.audio) ? b.audio : "Swahili";
   const defaultSeason = Math.max(1, Number(b.season) || 1);
+  const manualSynopsis = String(b.synopsis || "").trim();
   const selectedIds = Array.isArray(b.selected_video_ids) && b.selected_video_ids.length > 0
     ? new Set(b.selected_video_ids.map((x) => String(x)))
     : null;
@@ -1269,12 +1340,23 @@ async function handleAdminImportYoutube(request, env) {
   let titleRecord;
   let episodes = [];
   let posterSourceVideoId = "";
+  let synopsisContext = null;
 
   if (type === "bongo") {
     // Prefer the longest matching video (avoids picking a 2-minute trailer over the full movie)
     const sorted = [...videos].sort((a, b) => b.durationSeconds - a.durationSeconds);
     const primary = sorted[0];
     posterSourceVideoId = primary.videoId || "";
+    synopsisContext = {
+      title: titleInput,
+      type: "bongo",
+      creator,
+      genre,
+      audio,
+      primaryDescription: primary.description,
+      tags: primary.tags || [],
+      sampleEpisodes: []
+    };
     titleRecord = {
       id: slugId,
       title: titleInput,
@@ -1343,6 +1425,19 @@ async function handleAdminImportYoutube(request, env) {
 
     const first = parsedEps[0];
     posterSourceVideoId = first.videoId || "";
+    synopsisContext = {
+      title: titleInput,
+      type: "simulizi",
+      creator,
+      genre,
+      audio,
+      primaryDescription: first.description,
+      tags: first.tags || [],
+      sampleEpisodes: parsedEps.slice(0, 5).map((ep) => ({
+        title: ep.title,
+        description: ep.description
+      }))
+    };
     titleRecord = {
       id: slugId,
       title: titleInput,
@@ -1361,12 +1456,25 @@ async function handleAdminImportYoutube(request, env) {
     };
   }
 
+  let synopsisSource = "youtube";
+  if (manualSynopsis) {
+    titleRecord.synopsis = manualSynopsis;
+    synopsisSource = "manual";
+  } else if (synopsisContext) {
+    const aiSynopsis = await generateSwahiliSynopsis(env, synopsisContext);
+    if (aiSynopsis) {
+      titleRecord.synopsis = aiSynopsis;
+      synopsisSource = "ai";
+    }
+  }
+
   if (mode === "preview") {
     return json(
       {
         ok: true,
         mode: "preview",
         title: titleRecord,
+        synopsisSource,
         episodes,
         matchedCount: videos.length,
         candidates: type === "bongo" ? videos : undefined
@@ -1377,7 +1485,7 @@ async function handleAdminImportYoutube(request, env) {
     );
   }
 
-  // Publish directly to Cloudflare D1 (keep existing poster_url if already customized)
+  // Publish directly to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
   const statements = [
     env.DB.prepare(
       `INSERT INTO titles (id, title, type, genre, year, rating, trending, creator, audio, runtime, play_url, poster_url, synopsis, status, updated_at)
@@ -1392,7 +1500,7 @@ async function handleAdminImportYoutube(request, env) {
          runtime = excluded.runtime,
          play_url = excluded.play_url,
          poster_url = CASE WHEN titles.poster_url != '' THEN titles.poster_url ELSE excluded.poster_url END,
-         synopsis = CASE WHEN excluded.synopsis != '' THEN excluded.synopsis ELSE titles.synopsis END,
+         synopsis = CASE WHEN ? != '' THEN ? WHEN titles.synopsis != '' THEN titles.synopsis ELSE excluded.synopsis END,
          status = 'published',
          updated_at = datetime('now')`
     ).bind(
@@ -1408,7 +1516,9 @@ async function handleAdminImportYoutube(request, env) {
       titleRecord.runtime,
       titleRecord.play_url,
       titleRecord.poster_url,
-      titleRecord.synopsis
+      titleRecord.synopsis,
+      manualSynopsis,
+      manualSynopsis
     )
   ];
 

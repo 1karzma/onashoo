@@ -822,6 +822,13 @@
             <span class="pill pill-published">Will Publish Live</span>
           </div>
           <div id="yt-preview-list" style="max-height: 240px; overflow-y: auto; display:flex; flex-direction:column; gap:8px;"></div>
+          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+              <label for="yt-preview-synopsis" style="font-size:0.82rem; font-weight:600; color:var(--text); margin:0;">Synopsis (Swahili — editable)</label>
+              <span id="yt-synopsis-badge" class="pill pill-simulizi" style="font-size:0.72rem;">AI Swahili</span>
+            </div>
+            <textarea id="yt-preview-synopsis" class="textarea" rows="3" style="min-height:76px; font-size:0.84rem;" placeholder="Swahili synopsis will be generated automatically..."></textarea>
+          </div>
         </div>
 
         <div class="modal-footer">
@@ -1380,6 +1387,7 @@
         $("yt-error").classList.add("hidden");
         $("yt-preview-box").classList.add("hidden");
         $("yt-preview-list").innerHTML = "";
+        $("yt-preview-synopsis").value = "";
         $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
       }
 
@@ -1410,6 +1418,10 @@
         const checkedBoxes = Array.from(document.querySelectorAll("#yt-preview-list input[type=checkbox]:checked"));
         if (!$("yt-preview-box").classList.contains("hidden") && checkedBoxes.length > 0) {
           payload.selected_video_ids = checkedBoxes.map((cb) => cb.value);
+        }
+        if (mode === "publish" && !$("yt-preview-box").classList.contains("hidden")) {
+          const previewSynopsis = $("yt-preview-synopsis").value.trim();
+          if (previewSynopsis) payload.synopsis = previewSynopsis;
         }
         return payload;
       }
@@ -1459,6 +1471,13 @@
                 )
                 .join("");
             }
+            $("yt-preview-synopsis").value = res.title.synopsis || "";
+            $("yt-synopsis-badge").textContent =
+              res.synopsisSource === "ai"
+                ? "AI Swahili"
+                : res.synopsisSource === "manual"
+                  ? "Manual"
+                  : "YouTube Fallback";
             $("yt-preview-box").classList.remove("hidden");
           } else {
             $("yt-modal").classList.add("hidden");

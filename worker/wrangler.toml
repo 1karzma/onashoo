@@ -11,3 +11,6 @@ GITHUB_BRANCH = "main"
 binding = "DB"
 database_name = "onashoo-db"
 database_id = "76e849a9-57ba-4209-9f27-be484dfa88b3"
+
+[ai]
+binding = "AI"
