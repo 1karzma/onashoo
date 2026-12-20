@@ -1403,6 +1403,7 @@ async function handleAdminImportYoutube(request, env) {
   }
 
   const mode = b.mode === "preview" ? "preview" : "publish";
+  const targetStatus = b.status === "draft" ? "draft" : "published";
   const channelUrl = String(b.channel_url || "").trim();
   const creatorInput = String(b.creator || "").trim();
   const titleInput = String(b.title || "").trim();
@@ -1419,44 +1420,116 @@ async function handleAdminImportYoutube(request, env) {
     return json({ ok: false, error: "channel_url and title are required" }, 400, request, env);
   }
 
-  const source = await resolveYoutubeSource(channelUrl, apiKey);
+  let source = await resolveYoutubeSource(channelUrl, apiKey);
   let matchedIds = [];
   let channelTitle = source.channelTitle || "";
+
+  // If importing a Simulizi from a single video link, resolve its channel so we can fetch from Episode 1
+  if (source.kind === "video" && type === "simulizi" && !selectedIds) {
+    try {
+      const seedVids = await fetchVideoDetailsBatch([source.videoId], apiKey);
+      const seedChId = seedVids[0]?.channelId;
+      if (seedChId) {
+        const chRes = await ytApiFetch("channels", { part: "id,snippet,contentDetails", id: seedChId }, apiKey);
+        const ch = chRes.items?.[0];
+        if (ch?.contentDetails?.relatedPlaylists?.uploads) {
+          source = {
+            kind: "channel",
+            channelId: ch.id,
+            channelTitle: ch.snippet?.title || seedVids[0]?.channelTitle || "",
+            uploadsPlaylistId: ch.contentDetails.relatedPlaylists.uploads
+          };
+          channelTitle = source.channelTitle;
+        }
+      }
+    } catch (err) {
+      console.warn("Could not expand single video to channel for Simulizi import:", err.message);
+    }
+  }
 
   if (source.kind === "video") {
     matchedIds = [source.videoId];
   } else if (source.kind === "playlist") {
-    const plItems = await fetchPlaylistVideoIds(source.playlistId, apiKey, 4);
+    const plItems = await fetchPlaylistVideoIds(source.playlistId, apiKey, 6);
     const filtered = plItems.filter((it) => videoMatchesTitle(it.title, titleInput));
     matchedIds = (filtered.length > 0 ? filtered : plItems).map((it) => it.videoId);
   } else {
     const uploads = source.uploadsPlaylistId
-      ? await fetchPlaylistVideoIds(source.uploadsPlaylistId, apiKey, 4)
+      ? await fetchPlaylistVideoIds(source.uploadsPlaylistId, apiKey, 6)
       : [];
-    let filtered = uploads.filter((it) => videoMatchesTitle(it.title, titleInput));
-
-    // Fallback to channel search if not found in latest 200 uploads
-    if (filtered.length === 0) {
-      const searchRes = await ytApiFetch(
-        "search",
-        {
-          part: "snippet",
-          channelId: source.channelId,
-          type: "video",
-          q: titleInput,
-          maxResults: 50
-        },
-        apiKey
-      );
-      filtered = (searchRes.items || [])
-        .map((it) => ({
-          videoId: it.id?.videoId,
-          title: it.snippet?.title || "",
-          publishedAt: it.snippet?.publishedAt || ""
-        }))
-        .filter((it) => it.videoId && videoMatchesTitle(it.title, titleInput));
+    const matchedMap = new Map();
+    for (const it of uploads) {
+      if (it.videoId && videoMatchesTitle(it.title, titleInput)) {
+        matchedMap.set(it.videoId, it);
+      }
     }
-    matchedIds = filtered.map((it) => it.videoId);
+
+    const hasEpisodeOne = () =>
+      Array.from(matchedMap.values()).some(
+        (it) => parseEpisodeNumbers(it.title, defaultSeason).epNum === 1
+      );
+
+    // Search the channel if no matches were found OR if a Simulizi is missing Episode 1 (mid-season)
+    if (source.channelId && (matchedMap.size === 0 || (type === "simulizi" && !hasEpisodeOne()))) {
+      try {
+        const searchRes = await ytApiFetch(
+          "search",
+          {
+            part: "snippet",
+            channelId: source.channelId,
+            type: "video",
+            q: titleInput,
+            maxResults: 50
+          },
+          apiKey
+        );
+        for (const it of searchRes.items || []) {
+          const vid = it.id?.videoId;
+          const vTitle = it.snippet?.title || "";
+          if (vid && !matchedMap.has(vid) && videoMatchesTitle(vTitle, titleInput)) {
+            matchedMap.set(vid, {
+              videoId: vid,
+              title: vTitle,
+              publishedAt: it.snippet?.publishedAt || ""
+            });
+          }
+        }
+      } catch (err) {
+        console.warn("Channel search fallback failed:", err.message);
+      }
+
+      // Second targeted search specifically for Episode 1 if still missing on large channels
+      if (type === "simulizi" && !hasEpisodeOne()) {
+        try {
+          const ep1Res = await ytApiFetch(
+            "search",
+            {
+              part: "snippet",
+              channelId: source.channelId,
+              type: "video",
+              q: `${titleInput} 1`,
+              maxResults: 25
+            },
+            apiKey
+          );
+          for (const it of ep1Res.items || []) {
+            const vid = it.id?.videoId;
+            const vTitle = it.snippet?.title || "";
+            if (vid && !matchedMap.has(vid) && videoMatchesTitle(vTitle, titleInput)) {
+              matchedMap.set(vid, {
+                videoId: vid,
+                title: vTitle,
+                publishedAt: it.snippet?.publishedAt || ""
+              });
+            }
+          }
+        } catch (err) {
+          console.warn("Channel Ep 1 search fallback failed:", err.message);
+        }
+      }
+    }
+
+    matchedIds = Array.from(matchedMap.keys());
   }
 
   if (selectedIds) {
@@ -1472,9 +1545,13 @@ async function handleAdminImportYoutube(request, env) {
     );
   }
 
-  const videos = await fetchVideoDetailsBatch(matchedIds, apiKey);
+  let videos = await fetchVideoDetailsBatch(matchedIds, apiKey);
   if (videos.length === 0) {
     return json({ ok: false, error: "Matched videos could not be loaded from YouTube." }, 404, request, env);
+  }
+  if (type === "simulizi" && !selectedIds) {
+    const cleaned = videos.filter((v) => !isLikelyNonEpisode(v, source.kind !== "playlist"));
+    if (cleaned.length > 0) videos = cleaned;
   }
 
   const slugId = slugifyTitle(titleInput) || `title-${Date.now()}`;
@@ -1514,7 +1591,7 @@ async function handleAdminImportYoutube(request, env) {
       play_url: primary.playUrl,
       poster_url: primary.thumbnail,
       synopsis: cleanSynopsis(primary.description),
-      status: "published"
+      status: targetStatus
     };
   } else {
     // Parse season & episode numbers, sort cleanly, and fill any missing numbers sequentially
@@ -1602,7 +1679,7 @@ async function handleAdminImportYoutube(request, env) {
       play_url: "",
       poster_url: first.thumbnail,
       synopsis: cleanSynopsis(first.description),
-      status: "published"
+      status: targetStatus
     };
   }
 
@@ -1661,7 +1738,7 @@ async function handleAdminImportYoutube(request, env) {
   const importedHasFinale = episodes.some((e) => e.isFinal && (e.season || 1) === latestImportedSeason);
   const initialAutoSync = type === "simulizi" && syncPlaylistId && !importedHasFinale ? 1 : 0;
 
-  // Publish directly to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
+  // Publish or save as draft to Cloudflare D1 (keep existing poster_url & synopsis if already customized)
   const statements = [
     env.DB.prepare(
       `INSERT INTO titles (
@@ -1669,7 +1746,7 @@ async function handleAdminImportYoutube(request, env) {
          play_url, poster_url, synopsis, source_url, source_playlist_id, source_kind,
          auto_sync, sync_season, sync_keyword, last_synced_at, status, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 'published', datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, datetime('now'))
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
          type = excluded.type,
@@ -1687,7 +1764,7 @@ async function handleAdminImportYoutube(request, env) {
          auto_sync = CASE WHEN excluded.type = 'simulizi' AND excluded.source_playlist_id != '' THEN excluded.auto_sync ELSE titles.auto_sync END,
          sync_season = excluded.sync_season,
          last_synced_at = datetime('now'),
-         status = 'published',
+         status = CASE WHEN titles.status = 'published' AND excluded.status = 'draft' THEN 'published' ELSE excluded.status END,
          updated_at = datetime('now')`
     ).bind(
       titleRecord.id,
@@ -1709,6 +1786,7 @@ async function handleAdminImportYoutube(request, env) {
       initialAutoSync,
       defaultSeason,
       "",
+      targetStatus,
       manualSynopsis,
       manualSynopsis
     )

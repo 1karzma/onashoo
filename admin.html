@@ -976,6 +976,13 @@
             <label for="yt-season">Default Season #</label>
             <input id="yt-season" class="input" type="number" min="1" value="1" />
           </div>
+          <div class="field">
+            <label for="yt-status">Import Status</label>
+            <select id="yt-status" class="select">
+              <option value="published">Publish Live</option>
+              <option value="draft">Save as Draft</option>
+            </select>
+          </div>
           <div class="field form-full" id="yt-save-creator-wrap" style="margin-top: -2px;">
             <label style="display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--muted); font-weight:500;">
               <input id="yt-save-creator" type="checkbox" />
@@ -989,7 +996,7 @@
         <div id="yt-preview-box" class="hidden" style="margin-top: 16px; border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: var(--bg);">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap;">
             <strong id="yt-preview-summary" style="font-size:0.9rem;">Matched Videos</strong>
-            <span class="pill pill-published">Will Publish Live</span>
+            <span id="yt-preview-status-pill" class="pill pill-published">Will Publish Live</span>
           </div>
           <div id="yt-preview-list" style="max-height: 240px; overflow-y: auto; display:flex; flex-direction:column; gap:8px;"></div>
           <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
@@ -1841,7 +1848,9 @@
           $("yt-creator").value = item.channelTitle || "";
           $("yt-title").value = item.suggestedTitle || item.title || "";
           $("yt-format").value = niche === "bongo" ? "bongo" : "simulizi";
+          $("yt-status").value = niche === "simulizi" ? "draft" : "published";
           $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
+          syncYtStatusUi();
           $("yt-save-creator").checked = !item.isSavedCreator;
           $("yt-title").focus();
         }
@@ -1999,13 +2008,30 @@
       });
 
       // YouTube Auto-Import Modal
+      function syncYtStatusUi() {
+        const isDraft = $("yt-status") && $("yt-status").value === "draft";
+        const pill = $("yt-preview-status-pill");
+        if (pill) {
+          pill.textContent = isDraft ? "Will Save as Draft" : "Will Publish Live";
+          pill.className = "pill " + (isDraft ? "pill-draft" : "pill-published");
+        }
+        const btn = $("yt-publish-btn");
+        if (btn && !btn.disabled) {
+          btn.textContent = isDraft ? "Import as Draft" : "Import & Publish Now";
+        }
+      }
+
       function resetYtModal() {
         $("yt-error").classList.add("hidden");
         $("yt-preview-box").classList.add("hidden");
         $("yt-preview-list").innerHTML = "";
         $("yt-preview-synopsis").value = "";
+        $("yt-status").value = "published";
         $("yt-season-wrap").classList.toggle("hidden", $("yt-format").value !== "simulizi");
+        syncYtStatusUi();
       }
+
+      $("yt-status").addEventListener("change", syncYtStatusUi);
 
       $("yt-import-btn").addEventListener("click", () => {
         openYtImportForCreator(null);
@@ -2027,6 +2053,7 @@
           genre: $("yt-genre").value.trim(),
           audio: $("yt-audio").value,
           season: Number($("yt-season").value) || 1,
+          status: $("yt-status").value === "draft" ? "draft" : "published",
           save_creator: mode === "publish" && $("yt-save-creator").checked
         };
         const checkedBoxes = Array.from(document.querySelectorAll("#yt-preview-list input[type=checkbox]:checked"));
@@ -2044,8 +2071,8 @@
         $("yt-error").classList.add("hidden");
         $("yt-preview-btn").disabled = true;
         $("yt-publish-btn").disabled = true;
-        const origPublishText = $("yt-publish-btn").textContent;
-        $("yt-publish-btn").textContent = mode === "preview" ? "Fetching..." : "Publishing...";
+        const isDraft = $("yt-status").value === "draft";
+        $("yt-publish-btn").textContent = mode === "preview" ? "Fetching..." : (isDraft ? "Drafting..." : "Publishing...");
 
         try {
           const res = await apiFetch("/api/admin/import-youtube", {
@@ -2097,7 +2124,7 @@
             $("yt-modal").classList.add("hidden");
             await loadAll();
             const epNote = res.title.type === "simulizi" ? ` (${res.episodesImported} episodes)` : "";
-            showToast(`Published "${res.title.title}"${epNote}`);
+            showToast(`${res.title.status === "draft" ? "Drafted" : "Published"} "${res.title.title}"${epNote}`);
             const importedItem = titlesData.find((t) => t.id === res.title.id);
             if (importedItem && (!importedItem.poster_url || importedItem.poster_url.includes("ytimg.com"))) {
               openPosterModal(importedItem);
@@ -2109,7 +2136,7 @@
         } finally {
           $("yt-preview-btn").disabled = false;
           $("yt-publish-btn").disabled = false;
-          $("yt-publish-btn").textContent = origPublishText;
+          syncYtStatusUi();
         }
       }
 
